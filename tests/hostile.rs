@@ -244,7 +244,119 @@ const CASES: &[Case] = &[
             }
         },
     },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo requests",
+        fixed: true,
+        run: servo_requests,
+    },
 ];
+
+/// Reads neither the network, while remote content is off, nor local files.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_requests() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let request: Vec<_> = line.split(' ').take(2).collect();
+            log.lock().unwrap().push(request.join(" "));
+            let _ = (&stream).write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let count = |request: &str| {
+        let requests = requests.lock().unwrap();
+        requests.iter().filter(|r| *r == request).count()
+    };
+
+    let file = concat!(
+        "file://",
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/webview_blitz.png"
+    );
+    let mail = format!(
+        "<meta http-equiv=refresh content='1;url={server}/refresh'>\
+         <iframe src='{server}/frame'></iframe>\
+         <img src='{server}/image'><img id=local src='{file}'>\
+         <script>navigator.sendBeacon('{server}/beacon'); fetch('{server}/fetch');\
+         new WebSocket('{server}/socket'.replace('http', 'ws'));\
+         setTimeout(() => location = '{file}', 500);\
+         setInterval(() => fetch('{server}/later'), 100);\
+         setTimeout(() => document.title = 'local ' + local.naturalWidth, 1500)</script>"
+    );
+    let mut engine = iced_webview::Servo::default();
+    assert!(engine.set_remote_content(false));
+    let id = engine.new_view(Size::new(400, 300), Some(PageType::Html(mail.clone())));
+    let wait = |engine: &mut iced_webview::Servo, done: &dyn Fn(&iced_webview::Servo) -> bool| {
+        while !done(engine) {
+            thread::sleep(Duration::from_millis(10));
+            engine.update();
+            engine.render();
+        }
+    };
+    let shows = |engine: &iced_webview::Servo, title| engine.get_title(id) == title;
+    wait(&mut engine, &|engine| shows(engine, "local 0"));
+    // The page gets no permission to navigate out of a refresh.
+    engine.refresh(id);
+    wait(&mut engine, &|engine| !shows(engine, "local 0"));
+    wait(&mut engine, &|engine| shows(engine, "local 0"));
+    assert_eq!(*requests.lock().unwrap(), [""; 0]);
+    assert_eq!(engine.get_url(id), "about:blank");
+
+    // Servo forgets pages more than 20 entries back with the next step, and requests them again.
+    let first = PageType::Url(format!("{server}/first"));
+    engine.goto(id, first);
+    wait(&mut engine, &|engine| {
+        engine.get_url(id).ends_with("/first")
+    });
+    let back = "<title>back</title><script>onload = () => { const n = history.length; let i = 0;\
+                const timer = setInterval(() => { if (++i <= 25) location.hash = i;\
+                else { clearInterval(timer); history.back();\
+                setTimeout(() => history.go(n - history.length), 300); } }, 10) }</script>";
+    engine.goto(id, PageType::Html(back.to_string()));
+    wait(&mut engine, &|engine| shows(engine, "back"));
+    let after = Instant::now() + Duration::from_millis(1500);
+    wait(&mut engine, &|_| Instant::now() > after);
+    assert_eq!(*requests.lock().unwrap(), ["GET /first"]);
+
+    // A click may navigate. The form keeps its method, although remote content is on by then.
+    let form = format!(
+        "<title>form</title><form method=post action='{server}/form'><button name=a value=b \
+         style='position:fixed;left:0;top:0;width:100%;height:100%'>x</button></form>"
+    );
+    engine.goto(id, PageType::Html(form));
+    wait(&mut engine, &|engine| shows(engine, "form"));
+    let after = Instant::now() + Duration::from_millis(300);
+    wait(&mut engine, &|_| Instant::now() > after);
+    engine.set_remote_content(true);
+    let (point, button) = (iced::Point::new(50.0, 50.0), iced::mouse::Button::Left);
+    for event in [
+        iced::mouse::Event::ButtonPressed(button),
+        iced::mouse::Event::ButtonReleased(button),
+    ] {
+        engine.handle_mouse_event(id, point, event);
+    }
+    wait(&mut engine, &|_| count("POST /form") == 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    engine.goto(id, PageType::Html(mail));
+    wait(&mut engine, &|_| {
+        ["/frame", "/image", "/fetch", "/socket", "/refresh"]
+            .into_iter()
+            .all(|path| count(&format!("GET {path}")) > 0)
+    });
+    wait(&mut engine, &|engine| {
+        engine.get_url(id).ends_with("/refresh")
+    });
+    assert_eq!(count("POST /beacon"), 0);
+}
 
 /// The deepest page Blitz shows, with `html` and `body`.
 #[cfg(feature = "blitz")]
@@ -425,9 +537,15 @@ fn main() -> ExitCode {
 }
 
 fn run_child(name: &str) -> Result<(), String> {
+    // SpiderMonkey reserves far more address space than it uses.
+    let memory = if name.starts_with("servo") {
+        "unlimited"
+    } else {
+        "4000000"
+    };
     let output = Command::new("sh")
         .arg("-c")
-        .arg("ulimit -v 4000000; ulimit -c 0; exec \"$0\"")
+        .arg(format!("ulimit -v {memory}; ulimit -c 0; exec \"$0\""))
         .arg(env::current_exe().unwrap())
         .env("HOSTILE_CASE", name)
         .stdin(Stdio::null())

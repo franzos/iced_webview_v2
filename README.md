@@ -214,7 +214,10 @@ Blitz and litehtml are not full browsers — there's no JavaScript, and renderin
 
 - **Large binary** — adds 50-150+ MB to the final binary due to SpiderMonkey and Servo's full rendering pipeline.
 - **System deps** — needs `fontconfig`, `make`, `cmake`, `clang` (recent version), and `nasm` at build time.
-- **Text selection** — Servo manages text selection and clipboard (Ctrl+C/V) internally, but the selection is not queryable from the embedding API (`get_selected_text()` returns None).
+- **No sandbox** — Servo runs in the app's process. A page that exploits a bug in Servo or SpiderMonkey has the rights of the app.
+- **Local files** — pages can't load or navigate to `file:` URLs, unless the app opened a `file:` URL itself.
+- **Remote content off** — nothing is loaded over the network but the page itself, and a page can only request another one after a click or Enter in it. Turning it back on starts a new history for a view with its next page or refresh, and `navigator.sendBeacon` stays blocked.
+- **Text selection** — Servo copies and pastes through the system clipboard (Ctrl+C/X/V) on its own. The embedding API doesn't expose the selected text: `get_selected_text()` returns `None` and `on_copy` isn't called.
 - **Intermittent SpiderMonkey crashes** — servo's JS engine can segfault during script execution on certain pages (`JS::GetScriptPrivate`). This is an upstream servo/SpiderMonkey issue, not specific to the embedding. Pages with heavy JS are more likely to trigger it.
 - **Rendering** — Servo software-renders to a CPU buffer, which is then uploaded to a persistent GPU texture via `queue.write_texture()` and displayed through iced's `shader` widget. The texture is only updated when Servo signals a new frame. This avoids the texture cache churn (and visible flickering) that would otherwise occur with iced's image Handle path during rapid frame updates like scrolling.
 

@@ -171,6 +171,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     /// apply it to the current page.
     ///
     /// The page itself is always fetched, redirects included, and so are links the user follows.
+    ///
+    /// Servo runs scripts. While it's off, they can't load anything, or request another page without
+    /// a click or Enter. Turning it on starts a new history for a view with its next page or refresh.
     pub fn set_remote_content(&mut self, enabled: bool) -> bool {
         self.engine.set_remote_content(enabled)
     }

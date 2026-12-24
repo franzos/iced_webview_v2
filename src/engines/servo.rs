@@ -1,8 +1,8 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
@@ -13,16 +13,18 @@ use super::{Engine, PageType, PixelFormat, ViewId, ViewManager};
 use crate::ImageInfo;
 
 use dpi::PhysicalSize;
+use keyboard_types::{Key, KeyState, NamedKey};
 use servo::{
     Cursor, InputEvent, KeyboardEvent, MouseButton as ServoMouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, RenderingContext,
-    Servo as ServoInstance, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
-    WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
+    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest, RenderingContext,
+    Servo as ServoInstance, ServoBuilder, ServoDelegate, SoftwareRenderingContext, WebResourceLoad,
+    WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent,
+    WheelMode,
 };
 use servo::{
     DeviceIndependentPixel, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, WebViewPoint,
 };
-use url::Url;
+use url::{Position, Url};
 
 /// Event-driven waker that Servo calls (from any thread) whenever it wants the
 /// embedder to spin its event loop. The `Notify` coalesces multiple wake signals
@@ -56,13 +58,48 @@ impl Hash for WakeSubId {
     }
 }
 
+/// How long after a click a page may navigate while remote content is off.
+const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Shared mutable state populated by the `WebViewDelegate` callbacks and
 /// drained each `update()` tick.
 struct DelegateState {
-    url: RefCell<Option<String>>,
-    title: RefCell<Option<String>>,
-    cursor: RefCell<Cursor>,
-    frame_ready: RefCell<bool>,
+    url: RefCell<Option<Url>>,
+    cursor: Cell<Cursor>,
+    frame_ready: Cell<bool>,
+    /// Whether this `WebView` loads remote content. Once off it stays off: Servo doesn't tell
+    /// which page a request belongs to, so turning it on takes a new `WebView`.
+    remote: Cell<bool>,
+    /// Whether the page is a local file.
+    local: Cell<bool>,
+    /// The last click or Enter that hasn't led to a navigation.
+    clicked: Cell<Option<Instant>>,
+    /// The page the app loads or refreshes, until Servo requests it.
+    requested: RefCell<Option<Url>>,
+    /// The page a click led to, until Servo requests it.
+    approved: RefCell<Option<Url>>,
+    /// Whether the app went back or forward, which can request a page again.
+    moved: Cell<bool>,
+}
+
+impl DelegateState {
+    /// Whether a page may be requested while remote content is off. Uses up the permission.
+    fn take_permission(&self, url: &Url) -> bool {
+        let take = |allowed: &RefCell<Option<Url>>| {
+            let mut allowed = allowed.borrow_mut();
+            allowed
+                .take_if(|allowed| is_same_page(allowed, url))
+                .is_some()
+        };
+        let (requested, approved) = (take(&self.requested), take(&self.approved));
+        requested || approved || self.moved.take()
+    }
+}
+
+/// Without the fragment, and the scheme, which Servo can upgrade to https.
+fn is_same_page(a: &Url, b: &Url) -> bool {
+    let page = Position::BeforeHost..Position::AfterQuery;
+    a[page.clone()] == b[page]
 }
 
 /// Per-webview delegate that writes into a shared `DelegateState`.
@@ -72,27 +109,103 @@ struct ViewDelegate {
 
 impl WebViewDelegate for ViewDelegate {
     fn notify_url_changed(&self, _webview: WebView, url: Url) {
-        *self.state.url.borrow_mut() = Some(url.to_string());
-    }
-
-    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
-        *self.state.title.borrow_mut() = title;
+        self.state.local.set(url.scheme() == "file");
+        self.state.moved.set(false);
+        *self.state.url.borrow_mut() = Some(url);
     }
 
     fn notify_cursor_changed(&self, _webview: WebView, cursor: Cursor) {
-        *self.state.cursor.borrow_mut() = cursor;
+        self.state.cursor.set(cursor);
     }
 
     fn notify_new_frame_ready(&self, _webview: WebView) {
-        *self.state.frame_ready.borrow_mut() = true;
+        self.state.frame_ready.set(true);
+    }
+
+    // Servo asks for links, forms, scripts, `<meta>` refreshes and reloads, but not for
+    // `<iframe src>` and the history.
+    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+        let state = &self.state;
+        match request.url.scheme() {
+            "file" if !state.local.get() => request.deny(),
+            "http" | "https" if !state.remote.get() => {
+                let requested = state.requested.borrow();
+                if requested
+                    .as_ref()
+                    .is_some_and(|url| is_same_page(url, &request.url))
+                {
+                    return;
+                }
+                let since = state.clicked.take();
+                if since.is_some_and(|at| at.elapsed() <= NAVIGATION_TIMEOUT) {
+                    *state.approved.borrow_mut() = Some(request.url.clone());
+                } else {
+                    request.deny();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+        let (request, state) = (&load.request, &self.state);
+        let scheme = request.url.scheme();
+        // Also set for a frame that a link or a script navigates.
+        let allowed = if request.is_for_main_frame {
+            state.local.set(scheme == "file");
+            state.take_permission(request.url.as_url()) || request.is_redirect
+        } else {
+            false
+        };
+        if !allowed && is_blocked(scheme, state.remote.get(), state.local.get()) {
+            block(load);
+        }
+    }
+}
+
+/// Handles the requests Servo doesn't assign to a view: `navigator.sendBeacon`, and what a closed
+/// view still sends.
+struct NoViewDelegate {
+    /// Cleared the first time remote content is turned off, and never set again.
+    remote: Rc<Cell<bool>>,
+}
+
+impl ServoDelegate for NoViewDelegate {
+    fn load_web_resource(&self, load: WebResourceLoad) {
+        if is_blocked(load.request.url.scheme(), self.remote.get(), false) {
+            block(load);
+        }
+    }
+}
+
+/// Whether a page may not load a resource. WebSockets arrive as `http` or `https`.
+fn is_blocked(scheme: &str, remote: bool, local: bool) -> bool {
+    match scheme {
+        "http" | "https" => !remote,
+        "file" => !local,
+        _ => false,
+    }
+}
+
+/// Answer with an empty response instead of loading.
+fn block(load: WebResourceLoad) {
+    let is_websocket = load.request.headers.contains_key("upgrade");
+    let response = WebResourceResponse::new(load.request.url.clone().into_url());
+    let load = load.intercept(response);
+    // A WebSocket waits forever after an ordinary response.
+    if is_websocket {
+        load.cancel();
     }
 }
 
 struct ServoView {
     webview: WebView,
     delegate_state: Rc<DelegateState>,
+    rendering_context: Rc<SoftwareRenderingContext>,
+    /// The URL of the page shown, `about:blank` for `PageType::Html`.
     url: String,
-    title: String,
+    /// The page that was asked for last, until Servo shows it.
+    pending: Option<Url>,
     cursor: Interaction,
     last_frame: ImageInfo,
     needs_render: bool,
@@ -106,19 +219,43 @@ struct ServoView {
 /// Rendering is software-based via `SoftwareRenderingContext`, producing RGBA
 /// pixel buffers that map directly to iced's image widget.
 ///
+/// ## Security
+///
+/// Servo runs in the app's process, without a sandbox. A page that exploits a bug in Servo or
+/// SpiderMonkey has the rights of the app.
+///
+/// Pages can't load or navigate to `file:` URLs, unless the page itself is a local file that the
+/// app opened with [`PageType::Url`]. A local page that shows a remote one in a frame can lose
+/// that access until it is refreshed.
+///
+/// ## Remote content
+///
+/// While `set_remote_content` is off, pages load nothing over the network: no images,
+/// stylesheets, fonts, scripts, frames, `fetch`, WebSockets or beacons. Scripts still run. A page
+/// can only request another one within two seconds of a click or Enter in it, so a script or a
+/// `<meta>` refresh can't on its own. A script can use any click for that, not only one on a link.
+///
+/// - A script can go back to a page of the view's history that is still in memory. That sends no
+///   request for the page, and what it loads is blocked.
+/// - Loading or refreshing a page after turning it on starts a new history for that view. A link
+///   followed before that leads to a page without remote content.
+/// - After it has been off once, `navigator.sendBeacon` stays blocked, because Servo doesn't tell
+///   which page uses it.
+///
 /// ## Text selection / clipboard
 ///
-/// Servo manages text selection and clipboard operations (Ctrl+C / Ctrl+V)
-/// internally — the selected text is rendered as part of the painted frame and
-/// copy/paste goes through Servo's `ClipboardDelegate`. The embedding API does
-/// not expose a way to query the current DOM selection, so `get_selected_text()`
-/// and `get_selection_rects()` cannot be implemented and use the default (empty)
-/// trait implementations.
+/// Servo copies and pastes through the system clipboard on its own (Ctrl+C, Ctrl+X, Ctrl+V). It
+/// has no API for the selected text, so `get_selected_text()` returns `None` and `on_copy` isn't
+/// called.
 pub struct Servo {
     instance: ServoInstance,
-    rendering_context: Rc<SoftwareRenderingContext>,
+    /// For views that can't get a context of their own.
+    fallback_context: Rc<SoftwareRenderingContext>,
     views: ViewManager<ServoView>,
     scale_factor: f32,
+    remote_content: Rc<Cell<bool>>,
+    /// The same for requests without a view.
+    no_view_remote: Rc<Cell<bool>>,
     /// Shared with `ServoWaker` — Servo signals this whenever it wants the
     /// embedder to call `spin_event_loop`. The iced subscription exposed by
     /// [`Servo::subscription`] awaits the same handle.
@@ -137,10 +274,8 @@ impl Servo {
     /// Create the Servo engine, returning an error if the software
     /// rendering context cannot be created.
     pub fn try_new() -> Result<Self, String> {
-        let size = PhysicalSize::new(ImageInfo::WIDTH, ImageInfo::HEIGHT);
-        let rendering_context = SoftwareRenderingContext::new(size)
+        let fallback_context = SoftwareRenderingContext::new(PhysicalSize::new(1, 1))
             .map_err(|e| format!("failed to create SoftwareRenderingContext: {e:?}"))?;
-        let rendering_context = Rc::new(rendering_context);
 
         let notify = Arc::new(Notify::new());
         let waker = ServoWaker {
@@ -150,12 +285,18 @@ impl Servo {
         let instance = ServoBuilder::default()
             .event_loop_waker(Box::new(waker))
             .build();
+        let no_view_remote = Rc::new(Cell::new(true));
+        instance.set_delegate(Rc::new(NoViewDelegate {
+            remote: Rc::clone(&no_view_remote),
+        }));
 
         Ok(Self {
             instance,
-            rendering_context,
+            fallback_context: Rc::new(fallback_context),
             views: ViewManager::default(),
             scale_factor: 1.0,
+            remote_content: Rc::new(Cell::new(true)),
+            no_view_remote,
             notify,
         })
     }
@@ -183,6 +324,74 @@ impl Servo {
         let fallback = iced::time::every(Duration::from_millis(500)).map(|_| crate::Action::Update);
 
         iced::Subscription::batch([wake_stream, fallback])
+    }
+
+    fn open(
+        &self,
+        context: &Rc<SoftwareRenderingContext>,
+        url: Option<Url>,
+    ) -> (WebView, Rc<DelegateState>) {
+        let state = Rc::new(DelegateState {
+            url: RefCell::new(None),
+            cursor: Cell::new(Cursor::Default),
+            frame_ready: Cell::new(false),
+            remote: Cell::new(self.remote_content.get()),
+            local: Cell::new(false),
+            clicked: Cell::new(None),
+            requested: RefCell::new(url.clone()),
+            approved: RefCell::new(None),
+            moved: Cell::new(false),
+        });
+        let mut builder = WebViewBuilder::new(
+            &self.instance,
+            Rc::clone(context) as Rc<dyn RenderingContext>,
+        )
+        .hidpi_scale_factor(euclid::Scale::new(self.scale_factor))
+        .delegate(Rc::new(ViewDelegate {
+            state: Rc::clone(&state),
+        }));
+        if let Some(url) = url {
+            builder = builder.url(url);
+        }
+        (builder.build(), state)
+    }
+
+    fn load(&mut self, id: ViewId, url: Url) {
+        let Some(view) = self.views.get(id) else {
+            return;
+        };
+        let reopened = (self.remote_content.get() && !view.delegate_state.remote.get())
+            .then(|| self.open(&view.rendering_context, Some(url.clone())));
+        let Some(view) = self.views.get_mut(id) else {
+            return;
+        };
+        if let Some((webview, state)) = reopened {
+            view.webview = webview;
+            view.delegate_state = state;
+        } else {
+            view.delegate_state.clicked.set(None);
+            *view.delegate_state.requested.borrow_mut() = Some(url.clone());
+            view.webview.load(url.clone());
+        }
+        view.pending = Some(url);
+    }
+}
+
+fn page_url(page: &PageType) -> Option<Url> {
+    match page {
+        PageType::Url(url) => Url::parse(url).ok(),
+        PageType::Html(html) => {
+            let html = urlencoding::encode(html);
+            Url::parse(&format!("data:text/html;charset=utf-8,{html}")).ok()
+        }
+    }
+}
+
+/// A `data:` URL is the whole page, and the app only knows it as HTML without a URL.
+fn reported_url(url: &Url) -> String {
+    match url.scheme() {
+        "data" => "about:blank".to_string(),
+        _ => url.to_string(),
     }
 }
 
@@ -217,7 +426,7 @@ fn physical_size(size: Size<u32>, scale: f32) -> PhysicalSize<u32> {
 }
 
 /// Paint a webview and capture the pixel buffer into `ImageInfo`.
-fn capture_frame(view: &mut ServoView, rendering_context: &SoftwareRenderingContext, scale: f32) {
+fn capture_frame(view: &mut ServoView, scale: f32) {
     let phys = physical_size(view.size, scale);
     let (w, h) = (phys.width, phys.height);
     if w == 0 || h == 0 {
@@ -228,7 +437,7 @@ fn capture_frame(view: &mut ServoView, rendering_context: &SoftwareRenderingCont
 
     let rect = DeviceIntRect::from_size(DeviceIntSize::new(w as i32, h as i32));
 
-    if let Some(image_buf) = rendering_context.read_to_image(rect) {
+    if let Some(image_buf) = view.rendering_context.read_to_image(rect) {
         let pixels = image_buf.into_raw();
         view.last_frame = ImageInfo::new(pixels, PixelFormat::Rgba, w, h);
     } else {
@@ -250,40 +459,34 @@ impl Engine for Servo {
 
         for view in self.views.values_mut() {
             // Drain delegate state
-            if let Some(url) = view.delegate_state.url.borrow_mut().take() {
-                view.url = url;
+            let state = &view.delegate_state;
+            if let Some(url) = state.url.take() {
+                view.url = reported_url(&url);
+                view.pending = None;
             }
-            if let Some(title) = view.delegate_state.title.borrow_mut().take() {
-                view.title = title;
-            }
-            {
-                let cursor = *view.delegate_state.cursor.borrow();
-                view.cursor = cursor_to_interaction(cursor);
-            }
-            if view.delegate_state.frame_ready.replace(false) {
+            view.cursor = cursor_to_interaction(state.cursor.get());
+            if state.frame_ready.take() {
                 view.needs_render = true;
             }
         }
     }
 
     fn render(&mut self) {
-        let rc = Rc::clone(&self.rendering_context);
         let scale = self.scale_factor;
         for view in self.views.values_mut() {
             if view.needs_render {
-                capture_frame(view, &rc, scale);
+                capture_frame(view, scale);
             }
         }
     }
 
     fn request_render(&mut self, id: ViewId) {
-        let rc = Rc::clone(&self.rendering_context);
         let scale = self.scale_factor;
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
         if view.needs_render {
-            capture_frame(view, &rc, scale);
+            capture_frame(view, scale);
         }
     }
 
@@ -292,51 +495,25 @@ impl Engine for Servo {
         let h = size.height.max(1);
         let size = Size::new(w, h);
 
-        let delegate_state = Rc::new(DelegateState {
-            url: RefCell::new(None),
-            title: RefCell::new(None),
-            cursor: RefCell::new(Cursor::Default),
-            frame_ready: RefCell::new(false),
-        });
-
-        let delegate = Rc::new(ViewDelegate {
-            state: Rc::clone(&delegate_state),
-        });
-
-        let (url_str, initial_url) = match &content {
-            Some(PageType::Url(u)) => (u.clone(), Url::parse(u).ok()),
-            Some(PageType::Html(html)) => {
-                let data_url =
-                    format!("data:text/html;charset=utf-8,{}", urlencoding::encode(html));
-                (String::new(), Url::parse(&data_url).ok())
-            }
-            None => (String::new(), None),
-        };
-
-        let mut builder = WebViewBuilder::new(
-            &self.instance,
-            Rc::clone(&self.rendering_context) as Rc<dyn servo::RenderingContext>,
-        )
-        .delegate(delegate as Rc<dyn WebViewDelegate>);
-
-        if let Some(url) = initial_url {
-            builder = builder.url(url);
-        }
-
-        let webview = builder.build();
-        webview.show();
-        webview.set_hidpi_scale_factor(
-            euclid::Scale::<f32, DeviceIndependentPixel, DevicePixel>::new(self.scale_factor),
-        );
+        // WebRender paints everything that shares a context into one frame.
         let phys = physical_size(size, self.scale_factor);
-        self.rendering_context.resize(phys);
+        let rendering_context = match SoftwareRenderingContext::new(phys) {
+            Ok(context) => Rc::new(context),
+            Err(e) => {
+                log::error!("iced_webview: no rendering context for a new servo view: {e:?}");
+                Rc::clone(&self.fallback_context)
+            }
+        };
+        let url = content.as_ref().and_then(page_url);
+        let (webview, delegate_state) = self.open(&rendering_context, url.clone());
         webview.resize(phys);
 
         let view = ServoView {
             webview,
             delegate_state,
-            url: url_str,
-            title: String::new(),
+            rendering_context,
+            url: "about:blank".to_string(),
+            pending: url,
             cursor: Interaction::Idle,
             last_frame: ImageInfo::blank(phys.width, phys.height),
             needs_render: true,
@@ -360,7 +537,6 @@ impl Engine for Servo {
 
     fn resize(&mut self, size: Size<u32>) {
         let phys = physical_size(size, self.scale_factor);
-        self.rendering_context.resize(phys);
         for view in self.views.values_mut() {
             view.size = size;
             view.webview.resize(phys);
@@ -380,7 +556,6 @@ impl Engine for Servo {
                 DevicePixel,
             >::new(scale));
             let phys = physical_size(view.size, scale);
-            self.rendering_context.resize(phys);
             view.webview.resize(phys);
             view.needs_render = true;
         }
@@ -390,8 +565,12 @@ impl Engine for Servo {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
-        if let Some(kb) = iced_keyboard_to_servo(event) {
-            view.webview.notify_input_event(InputEvent::Keyboard(kb));
+        if let Some(event) = super::keys::convert(&event) {
+            if event.state == KeyState::Down && event.key == Key::Named(NamedKey::Enter) {
+                view.delegate_state.clicked.set(Some(Instant::now()));
+            }
+            view.webview
+                .notify_input_event(InputEvent::Keyboard(KeyboardEvent { event }));
         }
     }
 
@@ -421,6 +600,7 @@ impl Engine for Servo {
                 }
             }
             mouse::Event::ButtonReleased(button) => {
+                view.delegate_state.clicked.set(Some(Instant::now()));
                 if let Some(servo_btn) = iced_button_to_servo(button) {
                     view.webview.notify_input_event(InputEvent::MouseButton(
                         MouseButtonEvent::new(
@@ -457,88 +637,71 @@ impl Engine for Servo {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
-        let (dx, dy, mode) = match delta {
-            mouse::ScrollDelta::Lines { x, y } => (x as f64, y as f64, WheelMode::DeltaLine),
-            mouse::ScrollDelta::Pixels { x, y } => (
-                (x * scale) as f64,
-                (y * scale) as f64,
-                WheelMode::DeltaPixel,
-            ),
-        };
-        let cursor_point = view.last_cursor;
         view.webview
             .notify_input_event(InputEvent::Wheel(WheelEvent {
-                delta: WheelDelta {
-                    x: dx,
-                    y: dy,
-                    z: 0.0,
-                    mode,
-                },
-                point: WebViewPoint::Device(cursor_point),
+                delta: wheel_delta(delta, scale),
+                point: WebViewPoint::Device(view.last_cursor),
             }));
     }
 
     fn goto(&mut self, id: ViewId, page_type: PageType) {
-        let Some(view) = self.views.get_mut(id) else {
-            return;
-        };
-        match page_type {
-            PageType::Url(url) => {
-                if let Ok(parsed) = Url::parse(&url) {
-                    view.url = url;
-                    view.webview.load(parsed);
-                }
-            }
-            PageType::Html(html) => {
-                let data_url = format!(
-                    "data:text/html;charset=utf-8,{}",
-                    urlencoding::encode(&html)
-                );
-                if let Ok(parsed) = Url::parse(&data_url) {
-                    view.webview.load(parsed);
-                }
-            }
+        if let Some(url) = page_url(&page_type) {
+            self.load(id, url);
         }
     }
 
     fn refresh(&mut self, id: ViewId) {
-        if let Some(view) = self.views.get(id) {
+        let Some(view) = self.views.get(id) else {
+            return;
+        };
+        if self.remote_content.get() && !view.delegate_state.remote.get() {
+            if let Some(url) = view.pending.clone().or_else(|| view.webview.url()) {
+                self.load(id, url);
+            }
+        } else {
+            *view.delegate_state.requested.borrow_mut() = view.webview.url();
             view.webview.reload();
         }
     }
 
+    fn set_remote_content(&mut self, enabled: bool) -> bool {
+        self.remote_content.set(enabled);
+        if !enabled {
+            self.no_view_remote.set(false);
+            for view in self.views.values() {
+                view.delegate_state.remote.set(false);
+                // Given while a script could navigate without a click.
+                view.delegate_state.approved.take();
+            }
+        }
+        true
+    }
+
     fn go_forward(&mut self, id: ViewId) {
         if let Some(view) = self.views.get(id) {
+            view.delegate_state.moved.set(true);
             view.webview.go_forward(1);
         }
     }
 
     fn go_back(&mut self, id: ViewId) {
         if let Some(view) = self.views.get(id) {
+            view.delegate_state.moved.set(true);
             view.webview.go_back(1);
         }
     }
 
     fn get_url(&self, id: ViewId) -> String {
-        let Some(view) = self.views.get(id) else {
-            return "about:blank".to_string();
-        };
-        if let Some(url) = view.webview.url() {
-            url.to_string()
-        } else if view.url.is_empty() {
-            "about:blank".to_string()
-        } else {
-            view.url.clone()
-        }
+        self.views
+            .get(id)
+            .map_or_else(|| "about:blank".to_string(), |view| view.url.clone())
     }
 
     fn get_title(&self, id: ViewId) -> String {
-        let Some(view) = self.views.get(id) else {
-            return String::new();
-        };
-        view.webview
-            .page_title()
-            .unwrap_or_else(|| view.title.clone())
+        self.views
+            .get(id)
+            .and_then(|view| view.webview.page_title())
+            .unwrap_or_default()
     }
 
     fn get_cursor(&self, id: ViewId) -> Interaction {
@@ -565,24 +728,72 @@ fn iced_button_to_servo(button: mouse::Button) -> Option<ServoMouseButton> {
     }
 }
 
-fn iced_keyboard_to_servo(event: keyboard::Event) -> Option<KeyboardEvent> {
-    use keyboard_types::{Code, KeyState, Location};
-
-    let (state, key, modifiers) = match event {
-        keyboard::Event::KeyPressed { key, modifiers, .. } => (KeyState::Down, key, modifiers),
-        keyboard::Event::KeyReleased { key, modifiers, .. } => (KeyState::Up, key, modifiers),
-        _ => return None,
+/// Servo takes physical pixels. A line is 76 pixels, as in its own example.
+fn wheel_delta(delta: mouse::ScrollDelta, scale: f32) -> WheelDelta {
+    let (x, y) = match delta {
+        mouse::ScrollDelta::Lines { x, y } => (x * 76.0, y * 76.0),
+        mouse::ScrollDelta::Pixels { x, y } => (x, y),
     };
+    WheelDelta {
+        x: f64::from(x * scale),
+        y: f64::from(y * scale),
+        z: 0.0,
+        mode: WheelMode::DeltaPixel,
+    }
+}
 
-    Some(KeyboardEvent {
-        event: keyboard_types::KeyboardEvent {
-            state,
-            key: super::keys::key(&key)?,
-            code: Code::Unidentified,
-            location: Location::Standard,
-            modifiers: super::keys::modifiers(modifiers),
-            repeat: false,
-            is_composing: false,
-        },
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_page() {
+        let same =
+            |a: &str, b: &str| is_same_page(&Url::parse(a).unwrap(), &Url::parse(b).unwrap());
+        assert!(same("http://a.example/x?q#1", "https://a.example/x?q"));
+        for other in [
+            "http://b.example/x?q",
+            "http://a.example/x",
+            "http://a.example:81/x?q",
+        ] {
+            assert!(!same("http://a.example/x?q", other), "{other}");
+        }
+    }
+
+    #[test]
+    fn wheel() {
+        let delta = |delta, scale| {
+            let WheelDelta { x, y, mode, .. } = wheel_delta(delta, scale);
+            assert_eq!(mode, WheelMode::DeltaPixel);
+            (x, y)
+        };
+        let lines = mouse::ScrollDelta::Lines { x: 1.0, y: -2.0 };
+        assert_eq!(delta(lines, 1.0), (76.0, -152.0));
+        assert_eq!(delta(lines, 2.0), (152.0, -304.0));
+        let pixels = mouse::ScrollDelta::Pixels { x: 3.0, y: -5.0 };
+        assert_eq!(delta(pixels, 2.0), (6.0, -10.0));
+    }
+
+    #[test]
+    fn blocked_schemes() {
+        for remote in [true, false] {
+            for local in [true, false] {
+                assert_eq!(is_blocked("http", remote, local), !remote);
+                assert_eq!(is_blocked("https", remote, local), !remote);
+                assert_eq!(is_blocked("file", remote, local), !local);
+                assert!(!is_blocked("data", remote, local));
+                assert!(!is_blocked("blob", remote, local));
+            }
+        }
+    }
+
+    #[test]
+    fn urls() {
+        let html = page_url(&PageType::Html("<p>50% #1 ü".into())).unwrap();
+        assert_eq!(html.fragment(), None);
+        assert_eq!(reported_url(&html), "about:blank");
+        let url = "https://a.example/b?c#d";
+        let page = page_url(&PageType::Url(url.into())).unwrap();
+        assert_eq!(reported_url(&page), url);
+    }
 }

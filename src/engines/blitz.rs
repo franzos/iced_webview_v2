@@ -28,7 +28,7 @@ use cursor_icon::CursorIcon;
 use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::{Tracer, TreeBuilderOpts};
 use html5ever::ParseOpts;
-use keyboard_types::{Code, Key, Location, Modifiers};
+use keyboard_types::{Key, Modifiers};
 
 /// Styling, layout and painting recurse. Grids need the most stack, 4.5 KB per level.
 const MAX_DEPTH: usize = 256;
@@ -709,59 +709,28 @@ impl Engine for Blitz {
 }
 
 fn iced_keyboard_to_blitz(event: keyboard::Event) -> Option<BlitzKeyEvent> {
-    let (keyboard::Event::KeyPressed {
-        key,
-        modified_key,
-        physical_key,
-        location,
-        modifiers,
-        ..
-    }
-    | keyboard::Event::KeyReleased {
-        key,
-        modified_key,
-        physical_key,
-        location,
-        modifiers,
-    }) = &event
-    else {
-        return None;
-    };
-
-    let shortcut = modifiers
-        .command()
-        .then(|| key.to_latin(*physical_key))
-        .flatten();
-    // Blitz would delete the text without a clipboard to put it on.
-    if shortcut == Some('x') {
-        return None;
-    }
-    let (state, text, is_auto_repeating) = match &event {
-        keyboard::Event::KeyPressed { text, repeat, .. } => {
-            (KeyState::Pressed, text.clone(), *repeat)
+    let converted = super::keys::convert(&event)?;
+    let (state, text, command) = match event {
+        keyboard::Event::KeyPressed {
+            text, modifiers, ..
+        } => (KeyState::Pressed, text, modifiers.command()),
+        keyboard::Event::KeyReleased { modifiers, .. } => {
+            (KeyState::Released, None, modifiers.command())
         }
-        _ => (KeyState::Released, None, false),
+        keyboard::Event::ModifiersChanged(_) => return None,
     };
-    let space = keyboard::Key::Named(keyboard::key::Named::Space);
-    let key = match (shortcut, &text) {
-        (Some(c), _) => Key::Character(c.to_string()),
-        // A dead key followed by space is reported as space, with the accent as its text.
-        (None, Some(text)) if *modified_key == space => Key::Character(text.to_string()),
-        _ => super::keys::key(modified_key)?,
-    };
+    // Blitz would delete the text without a clipboard to put it on.
+    if command && converted.key == Key::Character("x".into()) {
+        return None;
+    }
 
     Some(BlitzKeyEvent {
-        key,
-        code: Code::Unidentified,
-        modifiers: super::keys::modifiers(*modifiers),
-        location: match location {
-            keyboard::Location::Standard => Location::Standard,
-            keyboard::Location::Left => Location::Left,
-            keyboard::Location::Right => Location::Right,
-            keyboard::Location::Numpad => Location::Numpad,
-        },
-        is_auto_repeating,
-        is_composing: false,
+        key: converted.key,
+        code: converted.code,
+        modifiers: converted.modifiers,
+        location: converted.location,
+        is_auto_repeating: converted.repeat,
+        is_composing: converted.is_composing,
         state,
         text,
     })
@@ -853,28 +822,10 @@ mod tests {
     };
 
     #[test]
-    fn keys_are_typed_with_their_modifiers() {
+    fn cutting_does_nothing() {
         let event = |key, modified, modifiers| {
             iced_keyboard_to_blitz(press(character(key), character(modified), modifiers))
         };
-        let shift = event("a", "A", IcedModifiers::SHIFT).unwrap();
-        assert_eq!(shift.key, Key::Character("A".to_string()));
-        assert_eq!(shift.modifiers, Modifiers::SHIFT);
-        assert_eq!(shift.location, Location::Numpad);
-        assert!(shift.is_auto_repeating);
-
-        let mut accent = press(
-            IcedKey::Named(Named::Space),
-            IcedKey::Named(Named::Space),
-            IcedModifiers::empty(),
-        );
-        if let keyboard::Event::KeyPressed { text, .. } = &mut accent {
-            *text = Some("'".into());
-        }
-        let accent = iced_keyboard_to_blitz(accent).unwrap();
-        assert_eq!(accent.key, Key::Character("'".to_string()));
-
-        // Shortcuts work on other layouts, here with a Cyrillic key. Cutting does nothing.
         let command = IcedModifiers::COMMAND;
         assert!(event("ч", "ч", command).is_none());
         assert!(event("x", "X", command | IcedModifiers::SHIFT).is_none());
