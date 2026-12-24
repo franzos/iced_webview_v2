@@ -1,5 +1,5 @@
 use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
@@ -31,6 +31,9 @@ pub(super) struct Provider {
     budget: Arc<AtomicUsize>,
     /// Requests left.
     requests: Arc<AtomicUsize>,
+    /// The style data of the document has a lock that panics instead of waiting. Held for
+    /// reading while a worker handles a stylesheet.
+    styles: Arc<RwLock<()>>,
     /// Every running request holds a clone.
     busy: Arc<()>,
     /// Time for a request. A stylesheet's includes waiting for a slot.
@@ -45,6 +48,7 @@ impl Provider {
             css_slots: Arc::new(Semaphore::new(MAX_PARALLEL)),
             budget: Arc::new(AtomicUsize::new(MAX_BYTES)),
             requests: Arc::new(AtomicUsize::new(MAX_REQUESTS)),
+            styles: Arc::default(),
             busy: Arc::new(()),
             load_time: LOAD_TIME,
         }
@@ -53,6 +57,11 @@ impl Provider {
     /// Refuse requests from now on, except for `data:`. Running ones finish.
     pub(super) fn block_remote(&self) {
         self.remote.store(false, Ordering::Relaxed);
+    }
+
+    /// Has to be held while parsing or resolving the document, which writes style data.
+    pub(super) fn lock_styles(&self) -> RwLockWriteGuard<'_, ()> {
+        self.styles.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether requests are running. Everything the handler of an ended one did is visible.
@@ -86,13 +95,16 @@ impl Provider {
             .map_err(|_| "too many requests".to_string())
     }
 
-    async fn load(&self, request: Request, css_deadline: Instant) -> Result<Bytes, String> {
+    async fn load(
+        &self,
+        request: Request,
+        is_css: bool,
+        css_deadline: Instant,
+    ) -> Result<Bytes, String> {
         let Request { url, headers, .. } = request;
         let bytes = if url.scheme() == "data" {
             decode(url.as_str())?
         } else {
-            let accept = headers.get(ACCEPT);
-            let is_css = accept.is_some_and(|accept| accept.as_bytes().starts_with(b"text/css"));
             let (slots, limit) = if is_css {
                 (&self.css_slots, MAX_CSS_SIZE)
             } else {
@@ -142,12 +154,17 @@ impl NetProvider for Provider {
             log::warn!("iced_webview: no tokio runtime to load '{url:.200}'");
             return handler.error(url, "no tokio runtime".to_string());
         };
+        let accept = request.headers.get(ACCEPT);
+        let is_css = accept.is_some_and(|accept| accept.as_bytes().starts_with(b"text/css"));
         let css_deadline = Instant::now() + self.load_time;
         // Holds `busy` until the handler is done.
         let provider = self.clone();
         runtime.spawn(async move {
-            match provider.load(request, css_deadline).await {
-                Ok(bytes) => handler.bytes(url, bytes),
+            match provider.load(request, is_css, css_deadline).await {
+                Ok(bytes) => {
+                    let _styles = is_css.then(|| provider.styles.read());
+                    handler.bytes(url, bytes);
+                }
                 Err(e) => {
                     log::debug!("iced_webview: failed to load '{url:.200}': {e}");
                     handler.error(url, e);
@@ -280,7 +297,7 @@ pub(super) mod tests {
         let runtime = Runtime::new().unwrap();
         let _guard = runtime.enter();
         let mut provider = Provider::new(true);
-        provider.load_time = Duration::from_secs(1);
+        provider.load_time = Duration::from_secs(3);
         let ok = server.join("ok").unwrap();
         let hanging: Vec<_> = (0..MAX_PARALLEL)
             .map(|_| start(&provider, Request::get(server.clone())))

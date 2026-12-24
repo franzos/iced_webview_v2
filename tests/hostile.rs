@@ -185,6 +185,28 @@ const CASES: &[Case] = &[
             });
         },
     },
+    // Worker threads read the style data of the page while others arrive and are added to it.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz many imports",
+        fixed: true,
+        run: || {
+            let font = "@font-face{font-family:f;src:url(data:,x)}";
+            let sheet = |i| format!("@import url('data:text/css,/*{i}*/{}');", font.repeat(400));
+            let imports: String = (0..40).map(sheet).collect();
+            let styles = "<style media=print>p{}</style>".repeat(200);
+            let html = format!("<style>{imports}</style>{styles}<p>x");
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _guard = runtime.enter();
+            for _ in 0..3 {
+                let (mut engine, _) = render::<iced_webview::Blitz>(&html, 1.0);
+                while runtime.metrics().num_alive_tasks() > 0 {
+                    engine.update();
+                    engine.render();
+                }
+            }
+        },
+    },
     // In everything whose layout recurses in its own way.
     #[cfg(feature = "blitz")]
     Case {

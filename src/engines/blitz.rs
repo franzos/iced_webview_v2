@@ -294,6 +294,7 @@ fn create_document(view: &BlitzView, color_scheme: ColorScheme) -> BaseDocument 
     };
 
     let mut doc = BaseDocument::new(config);
+    let _styles = view.net.lock_styles();
     parse(&mut doc.mutate(), &view.html, PARSE_TIME);
     doc
 }
@@ -337,7 +338,9 @@ fn render_view(view: &mut BlitzView) {
     let mut scene = vello::Scene::new();
     if let Some(doc) = view.document.as_mut() {
         // Applies loaded resources, hover styles, a new size and the state of animations.
+        let styles = view.net.lock_styles();
         doc.resolve_and_settle(now(), None);
+        drop(styles);
         if !doc.has_pending_critical_resources() {
             if let Some(fragment) = view.fragment.take() {
                 doc.scroll_to_fragment(&fragment);
