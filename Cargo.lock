@@ -3574,6 +3574,7 @@ dependencies = [
  "cef",
  "cursor-icon",
  "dpi 0.1.2",
+ "encoding_rs",
  "euclid",
  "iced",
  "keyboard-types 0.7.0",

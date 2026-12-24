@@ -15,7 +15,7 @@ use crate::{PageType, ViewId};
 #[cfg(any(feature = "litehtml", feature = "blitz"))]
 const MAX_IMAGES: usize = 128;
 
-/// Result type of `crate::fetch::fetch_html`: `(html, css_cache)` on success.
+/// Result of loading a page: `(html, css_cache)` on success.
 pub(crate) type FetchHtmlResult = Result<(String, HashMap<String, String>), String>;
 
 /// Constructor for a widget's `ImageFetchComplete` action variant.
@@ -108,9 +108,8 @@ where
     A: 'static,
     Message: Send + 'static,
 {
-    let url_clone = url.clone();
-    Task::perform(crate::fetch::fetch_html(url), move |result| {
-        mapper(make_action(view_id, url_clone, result))
+    Task::perform(crate::fetch::fetch_html(url), move |(url, result)| {
+        mapper(make_action(view_id, url, result))
     })
 }
 
@@ -178,6 +177,7 @@ pub(crate) fn handle_fetch_complete<E: Engine>(
     if !engine.has_view(view_id) {
         return false;
     }
+    engine.goto(view_id, PageType::Url(url.to_string()));
     match result {
         Ok((html, css_cache)) => {
             engine.set_css_cache(view_id, css_cache);
@@ -224,5 +224,22 @@ pub(crate) fn handle_image_fetch_complete<E: Engine>(
                 log::warn!("iced_webview: failed to fetch image '{}': {}", src, e);
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "litehtml"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_takes_the_url_it_was_loaded_from() {
+        let mut engine = crate::Litehtml::default();
+        let id = engine.new_view(iced::Size::new(100, 100), None);
+        engine.goto(id, PageType::Url("https://a.example/old".into()));
+
+        let url = "https://b.example/new#part";
+        let page = ("<p>x".to_string(), HashMap::new());
+        assert!(handle_fetch_complete(&mut engine, id, url, Ok(page)));
+        assert_eq!(engine.get_url(id), url);
     }
 }
