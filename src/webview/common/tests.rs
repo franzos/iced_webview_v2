@@ -983,3 +983,148 @@ fn copy_key_copies_once_per_press<W: Webview>() {
     webview.copy(id);
     assert_eq!(copies(), ["copy text"]);
 }
+
+/// `subscription()` with litehtml in both webviews: it ends with the work.
+#[cfg(feature = "litehtml")]
+mod subscription {
+    use super::*;
+    use crate::Litehtml;
+
+    macro_rules! in_webview {
+        ($name:ident, $webview:ident, $update:expr, $show:expr, $go_to:expr) => {
+            #[test]
+            fn $name() {
+                type Web = $webview::WebView<Litehtml, String>;
+                let open = |mut web: Web, page: &str| {
+                    let _ = web.update($webview::Action::CreateView(html(page)));
+                    let id = web.engine.view_ids()[0];
+                    $show(&mut web);
+                    (web, id)
+                };
+                let images = |count| -> String {
+                    let image = |i| format!("<img src='https://a.example/{i}.png'>");
+                    (0..count).map(image).collect()
+                };
+                let mapped = || Web::new().on_action(|_| String::new());
+                let arrive = |web: &mut Web, id: ViewId| {
+                    let (src, epoch) = ("https://a.example/0.png".into(), web.loads[&id].epoch);
+                    let result = Ok(Vec::new());
+                    let action =
+                        $webview::Action::ImageFetchComplete(id, src, result, false, epoch);
+                    let _ = web.update(action);
+                };
+                assert_eq!(Web::new().subscription().units(), 0);
+
+                let mut remote_off = mapped();
+                remote_off.set_remote_content(false);
+                for (web, page, requests) in [
+                    (mapped(), images(0), 0),
+                    (mapped(), images(MAX_IMAGES + 1), MAX_IMAGES),
+                    (
+                        mapped(),
+                        "<img src='ftp://a.example/1.png'><img src='cid:a'>".into(),
+                        0,
+                    ),
+                    (Web::new(), images(2), 0),
+                    (remote_off, images(2), 0),
+                ] {
+                    let (mut web, id) = open(web, &page);
+                    assert_eq!(web.subscription().units(), usize::from(!page.is_empty()));
+                    assert_eq!(web.update($update).units(), requests);
+                    assert_eq!(web.subscription().units(), 0);
+                    // Nothing that was dropped comes back.
+                    web.set_remote_content(true);
+                    assert_eq!(web.update($update).units(), 0);
+                    assert_eq!(web.loads[&id].inflight, requests);
+                }
+
+                // One of two images never arrives.
+                let (mut web, id) = open(mapped(), &images(2));
+                let _ = web.update($update);
+                arrive(&mut web, id);
+                let _ = web.update($update);
+                assert_eq!(web.subscription().units(), 1);
+                let since = &mut web.loads.get_mut(&id).unwrap().staged_since;
+                *since = since.unwrap().checked_sub(FLUSH_DELAY);
+                let _ = web.update($update);
+                assert_eq!(web.subscription().units(), 0);
+
+                // The next page takes its time.
+                arrive(&mut web, id);
+                let _ = web.update($go_to(id));
+                assert!(web.loads[&id].pending.is_some());
+                let _ = web.update($update);
+                assert_eq!(web.subscription().units(), 0);
+            }
+        };
+    }
+
+    in_webview!(
+        in_basic,
+        basic,
+        basic::Action::Update,
+        |web: &mut Web| drop(web.update(basic::Action::ChangeView(0))),
+        |_| basic::Action::GoToUrl(Url::parse(B).unwrap())
+    );
+    in_webview!(
+        in_advanced,
+        advanced,
+        advanced::Action::UpdateAll,
+        |_: &mut Web| {},
+        |id| advanced::Action::GoToUrl(id, Url::parse(B).unwrap())
+    );
+
+    #[test]
+    fn background_view_in_basic_catches_up() {
+        let mut web = basic::WebView::<Litehtml, String>::new().on_action(|_| String::new());
+        for page in ["<img src='https://a.example/0.png'>", "<p>x"] {
+            let _ = web.update(basic::Action::CreateView(html(page)));
+        }
+        let _ = web.update(basic::Action::ChangeView(1));
+        assert_eq!(web.subscription().units(), 0);
+        let _ = web.update(basic::Action::ChangeView(0));
+        assert_eq!(web.subscription().units(), 1);
+        assert_eq!(web.update(basic::Action::Update).units(), 1);
+        assert_eq!(web.subscription().units(), 0);
+    }
+}
+
+#[cfg(feature = "blitz")]
+#[test]
+fn background_view_in_basic_catches_up_with_blitz() {
+    use crate::fetch::tests::{send, serve};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let (release, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let server = serve(move |_, _, stream| {
+        let _ = held.lock().unwrap().recv();
+        send(stream, "200 OK", "", "p{color:red}");
+    });
+    let mut web = basic::WebView::<crate::Blitz, String>::new();
+    let page = format!("<link rel=stylesheet href='{server}'><p>x");
+    for page in [page.as_str(), "<p>x"] {
+        let _ = web.update(basic::Action::CreateView(html(page)));
+    }
+    let _ = web.update(basic::Action::ChangeView(1));
+    assert_eq!(web.subscription().units(), 0);
+    let _ = web.update(basic::Action::ChangeView(0));
+    assert_eq!(web.subscription().units(), 1);
+
+    let _ = web.update(basic::Action::ChangeView(1));
+    release.send(()).unwrap();
+    while runtime.metrics().num_alive_tasks() > 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(web.subscription().units(), 0);
+    let id = web.engine.view_ids().into_iter().min().unwrap();
+    let _ = web.update(basic::Action::ChangeView(0));
+    while web.subscription().units() > 0 {
+        let _ = web.update(basic::Action::Update);
+    }
+    let frame = web.engine.gpu_frame(id).unwrap();
+    let frame = frame.lock().unwrap();
+    let encoding = frame.as_ref().unwrap().scene.encoding();
+    assert!(!encoding.resources.glyphs.is_empty());
+}

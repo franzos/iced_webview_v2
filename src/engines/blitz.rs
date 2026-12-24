@@ -8,7 +8,7 @@ use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 
 use super::blitz_net::Provider;
-use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager};
+use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager, FRAME_TIME};
 use crate::ImageInfo;
 
 use anyrender_vello::VelloScenePainter;
@@ -32,6 +32,9 @@ use keyboard_types::{Key, Modifiers};
 
 /// Styling, layout and painting recurse. Grids need the most stack, 4.5 KB per level.
 const MAX_DEPTH: usize = 256;
+
+/// How often `subscription()` looks for finished requests.
+const LOADING_TIME: Duration = Duration::from_millis(100);
 
 const PARSE_TIME: Duration = Duration::from_secs(2);
 
@@ -119,6 +122,21 @@ pub struct Blitz {
     scale_factor: f32,
     color_scheme: ColorScheme,
     remote_content: bool,
+}
+
+impl Blitz {
+    /// How often a view needs an update, `None` if it's settled.
+    pub(crate) fn tick(&self, id: ViewId) -> Option<Duration> {
+        let view = self.views.get(id)?;
+        // Read before the redraw flag, which a request sets before it ends.
+        let loading = view.net.is_busy();
+        let animating = view.document.as_ref().is_some_and(|doc| doc.is_animating());
+        if view.needs_render || animating || view.redraw_requested.load(Ordering::Acquire) {
+            Some(FRAME_TIME)
+        } else {
+            loading.then_some(LOADING_TIME)
+        }
+    }
 }
 
 fn detect_color_scheme() -> ColorScheme {
@@ -1038,6 +1056,139 @@ mod tests {
         let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
         let node = doc.query_selector(selector).unwrap().unwrap();
         doc.get_node(node).unwrap().final_layout().size.width
+    }
+
+    /// Updates as `subscription()` does, until nothing is left to do.
+    fn settle(engine: &mut Blitz, id: ViewId) {
+        let start = Instant::now();
+        while let Some(rate) = engine.tick(id) {
+            assert!(start.elapsed() < Duration::from_secs(20), "never settles");
+            std::thread::sleep(rate);
+            engine.update();
+            engine.render();
+        }
+    }
+
+    #[test]
+    fn ticks_only_while_there_is_work() {
+        let (mut engine, id) =
+            page("<style>body{margin:0} p{height:2000px} p:hover{color:red}</style><p>x");
+        let scroll = mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+        };
+        type Change<'a> = &'a dyn Fn(&mut Blitz);
+        let changes: [(&str, Change); 8] = [
+            ("hover", &|engine| mouse(engine, id, 10.0, MOVED)),
+            ("leave", &|engine| {
+                mouse(engine, id, 10.0, mouse::Event::CursorLeft)
+            }),
+            ("scroll", &|engine| mouse(engine, id, 10.0, scroll)),
+            ("resize", &|engine| engine.resize(Size::new(300, 200))),
+            ("scale", &|engine| engine.set_scale_factor(2.0)),
+            ("refresh", &|engine| engine.refresh(id)),
+            ("fragment", &|engine| {
+                engine.scroll_to_fragment(id, "");
+            }),
+            ("page", &|engine| {
+                engine.goto(id, PageType::Html("<b>x</b>".into()))
+            }),
+        ];
+        settle(&mut engine, id);
+        for (name, change) in changes {
+            assert_eq!(engine.tick(id), None, "before {name}");
+            let shown = engine.get_view(id).pixels().generation;
+            change(&mut engine);
+            assert_eq!(engine.tick(id), Some(FRAME_TIME), "{name}");
+            settle(&mut engine, id);
+            assert_ne!(engine.get_view(id).pixels().generation, shown, "{name}");
+        }
+        engine.remove_view(id);
+        assert_eq!(engine.tick(id), None);
+    }
+
+    #[test]
+    fn ticks_until_an_animation_ends() {
+        let (mut engine, id) = page(
+            "<style>@keyframes in{from{width:0}to{width:90px}}\
+             p{width:90px;animation:in 200ms}</style><p>x",
+        );
+        assert_eq!(engine.tick(id), Some(FRAME_TIME));
+        settle(&mut engine, id);
+        assert_eq!(width(&engine, id, "p"), 90.0);
+
+        let (mut engine, id) = page(
+            "<style>@keyframes in{from{width:0}to{width:90px}}\
+             p{animation:in 1s infinite}</style><p>x",
+        );
+        for _ in 0..5 {
+            engine.update();
+            engine.render();
+            assert_eq!(engine.tick(id), Some(FRAME_TIME));
+        }
+    }
+
+    #[test]
+    fn ticks_slowly_while_requests_run() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (gate, server) = Gate::serve();
+        let html = format!("<link rel=stylesheet href='{server}'><p>x");
+        let (mut engine, id) = page(&html);
+        let fragment = "part";
+        assert!(!engine.scroll_to_fragment(id, fragment));
+        engine.update();
+        engine.render();
+        assert_eq!(engine.tick(id), Some(LOADING_TIME));
+        gate.release();
+        settle(&mut engine, id);
+        assert!(paints_text(&engine, id));
+        assert!(engine.views.get(id).unwrap().fragment.is_none());
+
+        // Refused at once, so nothing is loading.
+        engine.set_remote_content(false);
+        engine.refresh(id);
+        assert_eq!(engine.tick(id), Some(FRAME_TIME));
+        engine.render();
+        settle(&mut engine, id);
+        assert!(paints_text(&engine, id));
+        assert_eq!(gate.requests(), 1);
+    }
+
+    #[test]
+    fn page_settles_with_everything_its_stylesheet_brings_in() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let server = serve(|path, _, stream| {
+            std::thread::sleep(Duration::from_millis(30));
+            match path {
+                "/a.css" => send(stream, "200 OK", "", "@import 'b.css';"),
+                "/b.css" => send(
+                    stream,
+                    "200 OK",
+                    "",
+                    "@font-face{font-family:f;src:url(f.ttf)}\
+                     p{width:70px;height:30px;font-family:f;background:url(late.svg)}",
+                ),
+                "/late.svg" | "/i.svg" => {
+                    send(stream, "200 OK", "Content-Type: image/svg+xml\r\n", SVG)
+                }
+                _ => send(stream, "404 Not Found", "", ""),
+            }
+        });
+        let html =
+            format!("<link rel=stylesheet href='{server}a.css'><p>x</p><img src='{server}i.svg'>");
+        let (mut engine, id) = page(&html);
+        settle(&mut engine, id);
+        assert_eq!(runtime.metrics().num_alive_tasks(), 0);
+        assert_eq!(width(&engine, id, "p"), 70.0);
+        assert_eq!(width(&engine, id, "img"), 20.0);
+        // What a page that never stops ticking shows is the same.
+        let shown = engine.get_view(id).pixels().generation;
+        for _ in 0..5 {
+            engine.update();
+            engine.render();
+        }
+        assert_eq!(engine.get_view(id).pixels().generation, shown);
     }
 
     #[test]

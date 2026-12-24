@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use iced::keyboard;
 use iced::mouse;
+#[cfg(any(feature = "litehtml", feature = "blitz"))]
+use iced::{time, Subscription};
 use iced::{Element, Point, Size, Task};
 use url::Url;
 
@@ -551,5 +553,33 @@ impl<Message: Send + Clone + 'static> WebView<crate::engines::servo::Servo, Mess
     /// timer when running with the `servo` feature.
     pub fn subscription(&self) -> iced::Subscription<Action> {
         self.engine.subscription()
+    }
+}
+
+#[cfg(feature = "litehtml")]
+impl<Message: Send + Clone + 'static> WebView<crate::engines::litehtml::Litehtml, Message> {
+    /// Yields [`Action::Update`] while the current view has something to render or images to
+    /// load, and nothing once it's settled. Use it instead of a timer. A view in the background
+    /// catches up when it's shown.
+    pub fn subscription(&self) -> Subscription<Action> {
+        self.get_current_view_id()
+            .and_then(|id| self.engine.tick(id))
+            .map_or_else(Subscription::none, |rate| {
+                time::every(rate).map(|_| Action::Update)
+            })
+    }
+}
+
+#[cfg(feature = "blitz")]
+impl<Message: Send + Clone + 'static> WebView<crate::engines::blitz::Blitz, Message> {
+    /// Yields [`Action::Update`] while the current view renders, loads or animates, and nothing
+    /// once it's settled. Use it instead of a timer. A view in the background catches up when
+    /// it's shown.
+    pub fn subscription(&self) -> Subscription<Action> {
+        self.get_current_view_id()
+            .and_then(|id| self.engine.tick(id))
+            .map_or_else(Subscription::none, |rate| {
+                time::every(rate).map(|_| Action::Update)
+            })
     }
 }

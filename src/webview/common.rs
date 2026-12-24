@@ -227,7 +227,10 @@ where
 
     #[cfg(any(feature = "litehtml", feature = "blitz"))]
     if let Some(mapper) = mapper {
+        let staged_since = load.staged_since;
         load.restart(load.remote);
+        // What has arrived still shows on the old page.
+        load.staged_since = staged_since;
         load.pending = Some(url.clone());
         load.pending_remote = remote;
         engine.page_requested(view_id);

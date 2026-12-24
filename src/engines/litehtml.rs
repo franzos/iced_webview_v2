@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 use percent_encoding::percent_decode_str;
 
-use super::{Engine, PageType, PixelFormat, ViewId, ViewManager};
+use super::{Engine, PageType, PixelFormat, ViewId, ViewManager, FRAME_TIME};
 use crate::util::resolve_url;
 use crate::ImageInfo;
 
@@ -243,6 +244,8 @@ struct LitehtmlView {
     cursor: Interaction,
     last_frame: ImageInfo,
     needs_render: bool,
+    /// Images to fetch, as `(src, base URL, redraw_on_ready)`.
+    pending_images: Vec<(String, String, bool)>,
     /// Fetched image bytes waiting to be flushed into the container.
     /// Accumulated between render cycles so multiple images cause only
     /// one document rebuild instead of one per image.
@@ -263,6 +266,24 @@ impl LitehtmlView {
     fn scroll_to(&mut self, y: f32) {
         let max_scroll = (self.content_height - self.size.height as f32).max(0.0);
         self.scroll_y = y.clamp(0.0, max_scroll);
+    }
+
+    /// Take over the images the container has found. It can't tell whether it has any.
+    fn collect_images(&mut self) {
+        let found = self.container_mut().inner_mut().take_pending_images();
+        for (src, redraw_on_ready) in found {
+            let container = self.container();
+            let baseurls = container.image_baseurls.borrow();
+            let baseurl = baseurls.get(&src).unwrap_or(&container.base_url).clone();
+            drop(baseurls);
+            self.pending_images.push((src, baseurl, redraw_on_ready));
+        }
+    }
+
+    fn forget_images(&mut self) {
+        self.pending_images.clear();
+        self.staged_images.clear();
+        self.container_mut().forget_images();
     }
 
     // SAFETY: `container_ptr` is valid until `drop`. The aliasing rules are violated: a live
@@ -303,6 +324,18 @@ impl Default for Litehtml {
             scale_factor: 1.0,
             remote_content: true,
         }
+    }
+}
+
+impl Litehtml {
+    /// How often a view needs an update, `None` if it's settled.
+    pub(crate) fn tick(&self, id: ViewId) -> Option<Duration> {
+        let view = self.views.get(id)?;
+        // A view without a size never renders. Resizing it asks for a render.
+        let visible = view.size.width > 0 && view.size.height > 0;
+        let work =
+            view.needs_render || !view.pending_images.is_empty() || !view.staged_images.is_empty();
+        (visible && work).then_some(FRAME_TIME)
     }
 }
 
@@ -483,6 +516,7 @@ fn render_view(view: &mut LitehtmlView) {
     } else {
         draw_view(view);
     }
+    view.collect_images();
 }
 
 /// Convert premultiplied-alpha RGBA pixels to straight alpha, in place.
@@ -589,6 +623,7 @@ impl Engine for Litehtml {
             cursor: Interaction::Idle,
             last_frame: ImageInfo::blank(w, h),
             needs_render: true,
+            pending_images: Vec::new(),
             staged_images: Vec::new(),
             selection_rects: Vec::new(),
             scroll_y: 0.0,
@@ -739,6 +774,10 @@ impl Engine for Litehtml {
             }
             _ => {}
         }
+        // Styles such as `:hover` can bring in new images.
+        if let Some(view) = self.views.get_mut(id) {
+            view.collect_images();
+        }
     }
 
     fn scroll(&mut self, id: ViewId, delta: mouse::ScrollDelta) {
@@ -765,8 +804,7 @@ impl Engine for Litehtml {
                 view.doc_state = None;
                 // Clear image state from the previous page so stale fetches
                 // don't interfere and new images are discovered fresh.
-                view.staged_images.clear();
-                view.container_mut().forget_images();
+                view.forget_images();
                 view.selection_rects.clear();
 
                 view.html = html;
@@ -784,8 +822,7 @@ impl Engine for Litehtml {
         };
         view.doc_state = None;
         // The container requests an image only once, and late results are dropped.
-        view.staged_images.clear();
-        view.container_mut().forget_images();
+        view.forget_images();
         view.needs_render = true;
     }
 
@@ -868,14 +905,7 @@ impl Engine for Litehtml {
     fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
         let mut result = Vec::new();
         for (id, view) in self.views.iter_mut() {
-            for (src, redraw_on_ready) in view.container_mut().inner_mut().take_pending_images() {
-                let baseurl = view
-                    .container()
-                    .image_baseurls
-                    .borrow()
-                    .get(&src)
-                    .cloned()
-                    .unwrap_or_else(|| view.container().base_url.clone());
+            for (src, baseurl, redraw_on_ready) in view.pending_images.drain(..) {
                 result.push((id, src, baseurl, redraw_on_ready));
             }
         }
@@ -1022,13 +1052,80 @@ mod tests {
     }
 
     #[test]
+    fn ticks_only_while_there_is_work() {
+        let (img, hover) = ("https://a.example/1.png", "https://a.example/2.png");
+        let (mut engine, id) = show(&format!(
+            "<style>body{{margin:0}} a{{display:block;height:50px}}\
+             a:hover{{background:url({hover})}}</style><a href=x>x</a><img src='{img}'>\
+             <p style='height:3000px'>"
+        ));
+        // Whether there was work, and the images found.
+        let mut work = |change: &dyn Fn(&mut Litehtml)| {
+            change(&mut engine);
+            let ticks = engine.tick(id).is_some();
+            engine.render();
+            let images = engine.take_pending_images();
+            assert_eq!(engine.tick(id), None);
+            let images: Vec<_> = images.into_iter().map(|(_, src, ..)| src).collect();
+            (ticks, images)
+        };
+        let none = Vec::<String>::new;
+        assert_eq!(work(&|_| {}), (true, vec![img.to_string()]));
+        assert_eq!(work(&|_| {}), (false, none()));
+
+        let point = Point::new(5.0, 5.0);
+        let moved = mouse::Event::CursorMoved { position: point };
+        let hovered = work(&|engine| engine.handle_mouse_event(id, point, moved));
+        assert_eq!(hovered, (true, vec![hover.to_string()]));
+        let again = work(&|engine| engine.handle_mouse_event(id, point, moved));
+        assert_eq!(again, (false, none()));
+
+        // The widget moves the image, which needs no render.
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 };
+        assert_eq!(work(&|engine| engine.scroll(id, delta)), (false, none()));
+
+        let staged = work(&|engine| {
+            engine.load_image_from_bytes(id, img, &decode_data_uri(RED_PNG).unwrap(), false);
+            assert!(engine.tick(id).is_some());
+            engine.flush_staged_images(id, SIZE);
+            assert!(engine.tick(id).is_none());
+        });
+        assert_eq!(staged, (false, none()));
+
+        assert_eq!(
+            work(&|engine| engine.resize(Size::new(0, 300))),
+            (false, none())
+        );
+        assert_eq!(
+            work(&|engine| engine.resize(Size::new(300, 300))),
+            (true, none())
+        );
+        assert_eq!(work(&|engine| engine.set_scale_factor(2.0)), (true, none()));
+        assert_eq!(
+            work(&|engine| engine.refresh(id)),
+            (true, vec![img.to_string()])
+        );
+
+        let off = work(&|engine| {
+            engine.set_remote_content(false);
+            engine.refresh(id);
+        });
+        assert_eq!(off, (true, none()));
+        let empty = work(&|engine| engine.goto(id, PageType::Html(String::new())));
+        assert_eq!(empty, (true, none()));
+        assert_eq!(work(&|engine| engine.remove_view(id)), (false, none()));
+    }
+
+    #[test]
     fn refresh_requests_images_again() {
         let mut engine = Litehtml::default();
         let html = "<img src='https://a.example/1.png'>".to_string();
         let id = engine.new_view(Size::new(100, 100), Some(PageType::Html(html)));
         assert_eq!(engine.take_pending_images().len(), 1);
-        engine.refresh(id);
-        engine.request_render(id);
+        for _ in 0..2 {
+            engine.refresh(id);
+            engine.request_render(id);
+        }
         assert_eq!(engine.take_pending_images().len(), 1);
     }
 

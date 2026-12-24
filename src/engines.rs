@@ -67,6 +67,10 @@ pub enum PixelFormat {
 /// Only used by advanced to get views, basic simply uses u32
 pub type ViewId = usize;
 
+/// How often `subscription()` updates a view that has something to draw.
+#[cfg(any(feature = "litehtml", feature = "blitz"))]
+const FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(16);
+
 /// Trait to handle multiple browser engines
 /// Currently only supports cpu renders via pixel_buffer
 /// Passing a View id that does not exist is handled gracefully (no-op / defaults)

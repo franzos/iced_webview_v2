@@ -4,9 +4,9 @@ use iced::{
 };
 use iced_webview::{Action, PageType, WebView};
 
-#[cfg(not(feature = "servo"))]
+#[cfg(feature = "cef")]
 use iced::time;
-#[cfg(not(feature = "servo"))]
+#[cfg(feature = "cef")]
 use std::time::Duration;
 
 #[cfg(feature = "cef")]
@@ -158,11 +158,11 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        #[cfg(feature = "servo")]
+        #[cfg(not(feature = "cef"))]
         {
             self.webview.subscription().map(Message::WebView)
         }
-        #[cfg(not(feature = "servo"))]
+        #[cfg(feature = "cef")]
         {
             time::every(Duration::from_millis(16))
                 .map(|_| Action::Update)

@@ -303,8 +303,7 @@ impl Servo {
 
     /// An iced [`Subscription`] that yields [`Action::Update`] whenever Servo
     /// signals it has work to do, plus a 500ms safety tick so the event loop
-    /// still runs if a wake is somehow missed. This replaces the hardcoded
-    /// `time::every(10ms)` pattern used for other engines.
+    /// still runs if a wake is somehow missed.
     ///
     /// [`Subscription`]: iced::Subscription
     /// [`Action::Update`]: crate::Action::Update

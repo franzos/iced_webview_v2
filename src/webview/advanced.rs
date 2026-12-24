@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use iced::keyboard;
 use iced::mouse;
+#[cfg(any(feature = "litehtml", feature = "blitz"))]
+use iced::{time, Subscription};
 use iced::{Element, Point, Size, Task};
 use url::Url;
 
@@ -449,5 +451,29 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 ViewEvent::Mouse(event, point) => Action::SendMouseEvent(id, event, point),
             },
         )
+    }
+}
+
+#[cfg(feature = "litehtml")]
+impl<Message: Send + Clone + 'static> WebView<crate::engines::litehtml::Litehtml, Message> {
+    /// Yields [`Action::UpdateAll`] while a view has something to render or images to load, and
+    /// nothing once all are settled. Use it instead of a timer.
+    pub fn subscription(&self) -> Subscription<Action> {
+        let rates = self.urls.keys().filter_map(|&id| self.engine.tick(id));
+        rates.min().map_or_else(Subscription::none, |rate| {
+            time::every(rate).map(|_| Action::UpdateAll)
+        })
+    }
+}
+
+#[cfg(feature = "blitz")]
+impl<Message: Send + Clone + 'static> WebView<crate::engines::blitz::Blitz, Message> {
+    /// Yields [`Action::UpdateAll`] while a view renders, loads or animates, and nothing once
+    /// all are settled. Use it instead of a timer.
+    pub fn subscription(&self) -> Subscription<Action> {
+        let rates = self.urls.keys().filter_map(|&id| self.engine.tick(id));
+        rates.min().map_or_else(Subscription::none, |rate| {
+            time::every(rate).map(|_| Action::UpdateAll)
+        })
     }
 }

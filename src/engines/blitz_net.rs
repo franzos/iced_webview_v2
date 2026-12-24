@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,8 @@ pub(super) struct Provider {
     budget: Arc<AtomicUsize>,
     /// Requests left.
     requests: Arc<AtomicUsize>,
+    /// Every running request holds a clone.
+    busy: Arc<()>,
     /// Time for a request. A stylesheet's includes waiting for a slot.
     pub(super) load_time: Duration,
 }
@@ -43,6 +45,7 @@ impl Provider {
             css_slots: Arc::new(Semaphore::new(MAX_PARALLEL)),
             budget: Arc::new(AtomicUsize::new(MAX_BYTES)),
             requests: Arc::new(AtomicUsize::new(MAX_REQUESTS)),
+            busy: Arc::new(()),
             load_time: LOAD_TIME,
         }
     }
@@ -50,6 +53,14 @@ impl Provider {
     /// Refuse requests from now on, except for `data:`. Running ones finish.
     pub(super) fn block_remote(&self) {
         self.remote.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether requests are running. Everything the handler of an ended one did is visible.
+    pub(super) fn is_busy(&self) -> bool {
+        let busy = Arc::strong_count(&self.busy) > 1;
+        // The count alone is read without ordering.
+        fence(Ordering::Acquire);
+        busy
     }
 
     fn check_remote(&self) -> Result<(), String> {
@@ -132,6 +143,7 @@ impl NetProvider for Provider {
             return handler.error(url, "no tokio runtime".to_string());
         };
         let css_deadline = Instant::now() + self.load_time;
+        // Holds `busy` until the handler is done.
         let provider = self.clone();
         runtime.spawn(async move {
             match provider.load(request, css_deadline).await {
@@ -354,6 +366,40 @@ pub(super) mod tests {
         }
         pub(in crate::engines) fn requests(&self) -> usize {
             self.0.lock().unwrap().0
+        }
+    }
+
+    #[test]
+    fn provider_is_busy_until_the_answer_is_handled() {
+        struct Slow(Arc<AtomicBool>);
+        impl Slow {
+            fn answer(&self) {
+                std::thread::sleep(Duration::from_millis(50));
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        impl NetHandler for Slow {
+            fn bytes(self: Box<Self>, _: String, _: Bytes) {
+                self.answer();
+            }
+            fn error(self: Box<Self>, _: String, _: String) {
+                self.answer();
+            }
+        }
+
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        for url in ["data:,x", "data:image/png"] {
+            let provider = Provider::new(true);
+            assert!(!provider.is_busy());
+            let answered = Arc::new(AtomicBool::new(false));
+            let request = Request::get(Url::parse(url).unwrap());
+            provider.fetch(0, request, Box::new(Slow(Arc::clone(&answered))));
+            assert!(provider.is_busy() || answered.load(Ordering::Relaxed));
+            while provider.is_busy() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(answered.load(Ordering::Relaxed), "{url}");
         }
     }
 
