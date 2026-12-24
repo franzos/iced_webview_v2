@@ -69,14 +69,14 @@ const CASES: &[Case] = &[
             assert_peak(600);
         },
     },
-    // With transparent huge pages the kernel keeps more of the frame resident, up to 630 MB.
+    // With transparent huge pages the kernel keeps more of the frame resident, 500 to 700 MB.
     #[cfg(feature = "litehtml")]
     Case {
         name: "litehtml p 50000",
         fixed: true,
         run: || {
             assert_height(litehtml(&"<p>x".repeat(50_000), 1.0), 1080.0, 32_768.0);
-            assert_peak(700);
+            assert_peak(900);
         },
     },
 ];

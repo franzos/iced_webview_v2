@@ -145,7 +145,7 @@ pub trait Engine {
     }
 
     /// Take the last anchor click URL from a view, if any.
-    /// Called after mouse events to detect link navigation.
+    /// Called after mouse and keyboard events to detect link navigation.
     fn take_anchor_click(&mut self, _id: ViewId) -> Option<String> {
         None
     }
@@ -168,6 +168,13 @@ pub trait Engine {
     /// resolve stylesheets without network access during parsing.
     fn set_css_cache(&mut self, _id: ViewId, _cache: HashMap<String, String>) {}
 
+    /// Whether the webview layer fetches a page's stylesheets for `set_css_cache`.
+    /// Engines that fetch them on their own return `false`.
+    #[doc(hidden)]
+    fn prefetches_css(&self) -> bool {
+        true
+    }
+
     /// Inject fetched image bytes into a view's container, keyed by the
     /// raw `src` value from the HTML. When `redraw_on_ready` is true, the
     /// image doesn't affect layout (CSS background or `<img>` with explicit
@@ -182,8 +189,8 @@ pub trait Engine {
     }
 
     /// Flush all staged images into the document and redraw.
-    /// Called when all in-flight image fetches have completed so the
-    /// full batch is processed in a single redraw.
+    /// Called when a view's last image fetch has completed, or a second
+    /// after its first image arrived, so a batch needs a single redraw.
     fn flush_staged_images(&mut self, _id: ViewId, _size: Size<u32>) {}
 
     /// Return all active view IDs.

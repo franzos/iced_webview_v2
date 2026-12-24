@@ -793,7 +793,9 @@ impl Engine for Litehtml {
             return;
         };
         view.doc_state = None;
-
+        // The container requests an image only once, and late results are dropped.
+        view.staged_images.clear();
+        view.container_mut().inner_mut().clear_pending_images();
         view.needs_render = true;
     }
 
@@ -940,5 +942,21 @@ impl Engine for Litehtml {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_requests_images_again() {
+        let mut engine = Litehtml::default();
+        let html = "<img src='https://a.example/1.png'>".to_string();
+        let id = engine.new_view(Size::new(100, 100), Some(PageType::Html(html)));
+        assert_eq!(engine.take_pending_images().len(), 1);
+        engine.refresh(id);
+        engine.request_render(id);
+        assert_eq!(engine.take_pending_images().len(), 1);
     }
 }

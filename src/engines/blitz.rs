@@ -245,6 +245,10 @@ impl Engine for Blitz {
         false
     }
 
+    fn prefetches_css(&self) -> bool {
+        false
+    }
+
     fn update(&mut self) {
         for view in self.views.values_mut() {
             // Pick up Blitz's internal request_redraw signal (scroll, hover,

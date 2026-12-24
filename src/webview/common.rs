@@ -3,24 +3,73 @@
 //! by passing variant constructors as `make_action`.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use iced::Task;
+use iced::{Size, Task};
 use url::Url;
 
 use crate::engines::Engine;
+use crate::webview::ON_ACTION_REQUIRED;
 use crate::{PageType, ViewId};
 
-/// Per-navigation cap on image fetches, mirroring MAX_STYLESHEETS in fetch.rs.
+/// Max number of images to request per page.
 #[cfg(any(feature = "litehtml", feature = "blitz"))]
 const MAX_IMAGES: usize = 128;
+/// Max size of all images of a page together.
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// How long an image waits for the others of its page before it's shown.
+const FLUSH_DELAY: Duration = Duration::from_secs(1);
 
 /// Result of loading a page: `(html, css_cache)` on success.
 pub(crate) type FetchHtmlResult = Result<(String, HashMap<String, String>), String>;
 
+/// Constructor for a widget's `FetchComplete` action variant.
+pub(crate) type MakePageAction<A> = fn(ViewId, String, FetchHtmlResult, u64) -> A;
+
 /// Constructor for a widget's `ImageFetchComplete` action variant.
 #[cfg(any(feature = "litehtml", feature = "blitz"))]
 pub(crate) type MakeImageAction<A> = fn(ViewId, String, Result<Vec<u8>, String>, bool, u64) -> A;
+
+/// The app's mapper from actions to its own messages, set with `on_action`.
+pub(crate) type Mapper<A, Message> = Arc<dyn Fn(A) -> Message + Send + Sync>;
+
+/// What a view is loading. Exists from creating the view until it's closed.
+#[cfg_attr(not(any(feature = "litehtml", feature = "blitz")), allow(dead_code))]
+pub(crate) struct Load {
+    /// Sent along with every fetch. A result with another epoch is dropped.
+    epoch: u64,
+    /// Images being fetched.
+    inflight: usize,
+    /// Images requested so far.
+    fetched: usize,
+    /// Bytes left for images.
+    budget: Arc<AtomicUsize>,
+    /// When the first image arrived that isn't shown yet.
+    staged_since: Option<Instant>,
+    /// The page being fetched.
+    pending: Option<String>,
+}
+
+pub(crate) type Loads = HashMap<ViewId, Load>;
+
+impl Load {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            inflight: 0,
+            fetched: 0,
+            budget: Arc::new(AtomicUsize::new(MAX_IMAGE_BYTES)),
+            staged_since: None,
+            pending: None,
+        }
+    }
+
+    fn restart(&mut self) {
+        *self = Self::new(self.epoch + 1);
+    }
+}
 
 /// Where a clicked anchor should take the view.
 pub(crate) enum AnchorTarget {
@@ -65,7 +114,7 @@ pub(crate) fn resolve_anchor_click(href: &str, current_url: &str) -> Option<Anch
 
 /// Query the window scale factor from iced and route it back as an action.
 pub(crate) fn query_scale_factor<A, Message>(
-    action_mapper: &Option<Arc<dyn Fn(A) -> Message + Send + Sync>>,
+    action_mapper: &Option<Mapper<A, Message>>,
     make_action: fn(f32) -> A,
 ) -> Task<Message>
 where
@@ -82,164 +131,235 @@ where
     }
 }
 
-/// Reset per-navigation image counters and bump the view's epoch so that
-/// in-flight image fetches from the previous page are discarded.
-pub(crate) fn begin_navigation(
-    nav_epochs: &mut HashMap<ViewId, u64>,
-    inflight_images: &mut usize,
-    fetched_images: &mut usize,
-    view_id: ViewId,
-) {
-    *inflight_images = 0;
-    *fetched_images = 0;
-    let epoch = nav_epochs.entry(view_id).or_insert(0);
-    *epoch = epoch.wrapping_add(1);
+/// Take the link clicked in a view. Scrolls to it if it's on the same page, otherwise
+/// returns where it leads.
+pub(crate) fn take_link<E: Engine>(engine: &mut E, view_id: ViewId) -> Option<Url> {
+    let href = engine.take_anchor_click(view_id)?;
+    match resolve_anchor_click(&href, &engine.get_url(view_id))? {
+        AnchorTarget::Fragment(fragment) => {
+            engine.scroll_to_fragment(view_id, &fragment);
+            None
+        }
+        AnchorTarget::Navigate(url) => Some(url),
+    }
 }
 
-/// Spawn an HTML fetch for engines without native URL support.
-#[cfg(any(feature = "litehtml", feature = "blitz"))]
-pub(crate) fn fetch_html_task<A, Message>(
-    view_id: ViewId,
-    url: String,
-    mapper: Arc<dyn Fn(A) -> Message + Send + Sync>,
-    make_action: fn(ViewId, String, FetchHtmlResult) -> A,
-) -> Task<Message>
+pub(crate) fn create_view<E, A, Message>(
+    engine: &mut E,
+    loads: &mut Loads,
+    size: Size<u32>,
+    page: PageType,
+    mapper: &Option<Mapper<A, Message>>,
+    make_action: MakePageAction<A>,
+) -> (ViewId, Task<Message>)
 where
+    E: Engine,
     A: 'static,
     Message: Send + 'static,
 {
-    Task::perform(crate::fetch::fetch_html(url), move |(url, result)| {
-        mapper(make_action(view_id, url, result))
-    })
+    match page {
+        PageType::Url(url) if !engine.handles_urls() => {
+            let id = engine.new_view(size, None);
+            loads.insert(id, Load::new(0));
+            let task = navigate(engine, loads, id, url, mapper, make_action);
+            (id, task)
+        }
+        page => {
+            let id = engine.new_view(size, Some(page));
+            loads.insert(id, Load::new(0));
+            (id, Task::none())
+        }
+    }
 }
 
-/// Fetch images discovered during layout, bumping the shared counters and
-/// tagging each fetch with the view's current navigation epoch.
-#[cfg(any(feature = "litehtml", feature = "blitz"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn dispatch_image_fetches<E, A, Message>(
+/// Start loading a URL. Without URL support in the engine, the view keeps its page and URL
+/// until [`commit`].
+pub(crate) fn navigate<E, A, Message>(
     engine: &mut E,
-    nav_epochs: &HashMap<ViewId, u64>,
-    fetched_images: &mut usize,
-    inflight_images: &mut usize,
-    mapper: &Arc<dyn Fn(A) -> Message + Send + Sync>,
+    loads: &mut Loads,
+    view_id: ViewId,
+    url: String,
+    mapper: &Option<Mapper<A, Message>>,
+    make_action: MakePageAction<A>,
+) -> Task<Message>
+where
+    E: Engine,
+    A: 'static,
+    Message: Send + 'static,
+{
+    let Some(load) = loads.get_mut(&view_id) else {
+        return Task::none();
+    };
+    if engine.handles_urls() {
+        load.restart();
+        engine.goto(view_id, PageType::Url(url));
+        return Task::none();
+    }
+
+    #[cfg(any(feature = "litehtml", feature = "blitz"))]
+    if let Some(mapper) = mapper {
+        load.restart();
+        load.pending = Some(url.clone());
+        let epoch = load.epoch;
+        let mapper = mapper.clone();
+        return Task::perform(
+            crate::fetch::fetch_html(url, engine.prefetches_css()),
+            move |(url, result)| mapper(make_action(view_id, url, result, epoch)),
+        );
+    }
+
+    #[cfg(not(any(feature = "litehtml", feature = "blitz")))]
+    let _ = (mapper, make_action);
+
+    log::error!("{ON_ACTION_REQUIRED}");
+    Task::none()
+}
+
+/// Load the page again: the one being fetched if there is one, otherwise the one shown.
+pub(crate) fn refresh<E, A, Message>(
+    engine: &mut E,
+    loads: &mut Loads,
+    view_id: ViewId,
+    mapper: &Option<Mapper<A, Message>>,
+    make_action: MakePageAction<A>,
+) -> Task<Message>
+where
+    E: Engine,
+    A: 'static,
+    Message: Send + 'static,
+{
+    let Some(load) = loads.get_mut(&view_id) else {
+        return Task::none();
+    };
+    let url = load.pending.take().or_else(|| {
+        let url = engine.get_url(view_id);
+        let is_http = Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+        (is_http && !engine.handles_urls()).then_some(url)
+    });
+    if let Some(url) = url {
+        return navigate(engine, loads, view_id, url, mapper, make_action);
+    }
+    load.restart();
+    engine.refresh(view_id);
+    Task::none()
+}
+
+/// Show a fetched page, or why it failed. Returns `false` if the view was closed or has
+/// started another load since.
+pub(crate) fn commit<E: Engine>(
+    engine: &mut E,
+    loads: &mut Loads,
+    view_id: ViewId,
+    url: String,
+    result: FetchHtmlResult,
+    epoch: u64,
+) -> bool {
+    let Some(load) = loads.get_mut(&view_id).filter(|load| load.epoch == epoch) else {
+        return false;
+    };
+    // The old page can request images until here, and they must not reach the new one.
+    load.restart();
+
+    let (html, css_cache) = result.unwrap_or_else(|e| {
+        let html = format!(
+            "<html><body><h1>Failed to load</h1><p>{}</p><p>{}</p></body></html>",
+            crate::util::html_escape(&url),
+            crate::util::html_escape(&e),
+        );
+        (html, HashMap::new())
+    });
+    let parsed = Url::parse(&url).ok();
+    engine.goto(view_id, PageType::Url(url));
+    engine.set_css_cache(view_id, css_cache);
+    engine.goto(view_id, PageType::Html(html));
+
+    if let Some(fragment) = parsed.as_ref().and_then(Url::fragment) {
+        // litehtml only has elements to scroll to after rendering.
+        engine.request_render(view_id);
+        engine.scroll_to_fragment(view_id, fragment);
+    }
+    true
+}
+
+/// Fetch the images found during layout. Without a mapper they are dropped.
+#[cfg(any(feature = "litehtml", feature = "blitz"))]
+pub(crate) fn dispatch_images<E, A, Message>(
+    engine: &mut E,
+    loads: &mut Loads,
+    mapper: &Option<Mapper<A, Message>>,
     make_action: MakeImageAction<A>,
-    tasks: &mut Vec<Task<Message>>,
-) where
+) -> Task<Message>
+where
     E: Engine,
     A: 'static,
     Message: Send + 'static,
 {
     let pending = engine.take_pending_images();
+    let Some(mapper) = mapper else {
+        return Task::none();
+    };
+    let mut tasks = Vec::new();
     for (view_id, src, baseurl, redraw_on_ready) in pending {
-        let page_url = engine.get_url(view_id);
+        let Some(load) = loads.get_mut(&view_id) else {
+            continue;
+        };
         // Resolve against the baseurl context (e.g. stylesheet URL),
         // falling back to the page URL.
-        let resolved = match crate::util::resolve_url(&src, &baseurl, &page_url) {
-            Ok(u) => u,
-            Err(_) => continue,
+        let page_url = engine.get_url(view_id);
+        let Ok(url) = crate::util::resolve_url(&src, &baseurl, &page_url) else {
+            continue;
         };
-        let scheme = resolved.scheme();
-        if scheme != "http" && scheme != "https" {
+        if !matches!(url.scheme(), "http" | "https") || load.fetched >= MAX_IMAGES {
             continue;
         }
-        if *fetched_images >= MAX_IMAGES {
-            continue;
-        }
-        *fetched_images += 1;
-        *inflight_images += 1;
+        load.fetched += 1;
+        load.inflight += 1;
+        let epoch = load.epoch;
         let mapper = mapper.clone();
-        let raw_src = src.clone();
-        let epoch = *nav_epochs.get(&view_id).unwrap_or(&0);
         tasks.push(Task::perform(
-            crate::fetch::fetch_image(resolved.to_string()),
-            move |result| {
-                mapper(make_action(
-                    view_id,
-                    raw_src,
-                    result,
-                    redraw_on_ready,
-                    epoch,
-                ))
-            },
+            crate::fetch::fetch_image(url, Arc::clone(&load.budget)),
+            move |result| mapper(make_action(view_id, src, result, redraw_on_ready, epoch)),
         ));
     }
+    Task::batch(tasks)
 }
 
-/// Apply a completed HTML fetch to the view. Returns `false` when the view
-/// no longer exists (nothing was applied).
-pub(crate) fn handle_fetch_complete<E: Engine>(
+/// Hand a fetched image to the engine, which keeps it until [`flush_images`].
+pub(crate) fn stage_image<E: Engine>(
     engine: &mut E,
-    view_id: ViewId,
-    url: &str,
-    result: FetchHtmlResult,
-) -> bool {
-    if !engine.has_view(view_id) {
-        return false;
-    }
-    engine.goto(view_id, PageType::Url(url.to_string()));
-    match result {
-        Ok((html, css_cache)) => {
-            engine.set_css_cache(view_id, css_cache);
-            engine.goto(view_id, PageType::Html(html));
-        }
-        Err(e) => {
-            let error_html = format!(
-                "<html><body><h1>Failed to load</h1><p>{}</p><p>{}</p></body></html>",
-                crate::util::html_escape(url),
-                crate::util::html_escape(&e),
-            );
-            engine.goto(view_id, PageType::Html(error_html));
-        }
-    }
-    true
-}
-
-/// Apply a completed image fetch: discard stale epochs, decrement the
-/// inflight counter, and hand the bytes to the engine.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn handle_image_fetch_complete<E: Engine>(
-    engine: &mut E,
-    nav_epochs: &HashMap<ViewId, u64>,
-    inflight_images: &mut usize,
+    loads: &mut Loads,
     view_id: ViewId,
     src: &str,
-    result: &Result<Vec<u8>, String>,
+    result: Result<Vec<u8>, String>,
     redraw_on_ready: bool,
     epoch: u64,
 ) {
-    let current_epoch = *nav_epochs.get(&view_id).unwrap_or(&0);
-    if epoch != current_epoch {
-        // Stale fetch from a previous navigation; the current epoch's
-        // inflight counter must not be touched.
+    let Some(load) = loads.get_mut(&view_id).filter(|load| load.epoch == epoch) else {
         return;
+    };
+    load.inflight = load.inflight.saturating_sub(1);
+    match result {
+        Ok(bytes) => {
+            engine.load_image_from_bytes(view_id, src, &bytes, redraw_on_ready);
+            load.staged_since.get_or_insert_with(Instant::now);
+        }
+        Err(e) => log::warn!("iced_webview: failed to fetch image '{src}': {e}"),
     }
-    *inflight_images = inflight_images.saturating_sub(1);
-    if engine.has_view(view_id) {
-        match result {
-            Ok(bytes) => {
-                engine.load_image_from_bytes(view_id, src, bytes, redraw_on_ready);
-            }
-            Err(e) => {
-                log::warn!("iced_webview: failed to fetch image '{}': {}", src, e);
-            }
+}
+
+/// Show fetched images, in as few redraws as possible: once a view has no more fetches
+/// running, or its first image has waited long enough.
+pub(crate) fn flush_images<E: Engine>(engine: &mut E, loads: &mut Loads, size: Size<u32>) {
+    for (&view_id, load) in loads {
+        let due = load
+            .staged_since
+            .is_some_and(|since| load.inflight == 0 || since.elapsed() >= FLUSH_DELAY);
+        if due {
+            load.staged_since = None;
+            engine.flush_staged_images(view_id, size);
         }
     }
 }
 
-#[cfg(all(test, feature = "litehtml"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn page_takes_the_url_it_was_loaded_from() {
-        let mut engine = crate::Litehtml::default();
-        let id = engine.new_view(iced::Size::new(100, 100), None);
-        engine.goto(id, PageType::Url("https://a.example/old".into()));
-
-        let url = "https://b.example/new#part";
-        let page = ("<p>x".to_string(), HashMap::new());
-        assert!(handle_fetch_complete(&mut engine, id, url, Ok(page)));
-        assert_eq!(engine.get_url(id), url);
-    }
-}
+#[cfg(all(test, any(feature = "litehtml", feature = "blitz")))]
+mod tests;

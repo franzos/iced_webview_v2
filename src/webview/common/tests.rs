@@ -1,0 +1,773 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use iced::{keyboard, mouse, Point};
+
+use super::*;
+use crate::webview::{advanced, basic};
+use crate::ImageInfo;
+
+/// Renders nothing, but records what it's told. Like litehtml, it only knows a page's title
+/// and images after rendering, and renders a new view at once.
+#[derive(Default)]
+pub(super) struct Fake {
+    views: BTreeMap<ViewId, FakeView>,
+    native_urls: bool,
+    frame: ImageInfo,
+}
+
+#[derive(Default)]
+struct FakeView {
+    url: String,
+    html: String,
+    css: HashMap<String, String>,
+    title: String,
+    dirty: bool,
+    renders: usize,
+    refreshes: usize,
+    wanted: Vec<String>,
+    staged: Vec<String>,
+    shown: Vec<String>,
+    clicked: Option<String>,
+    scrolled_to: Option<String>,
+}
+
+impl FakeView {
+    fn render(&mut self) {
+        if std::mem::take(&mut self.dirty) {
+            self.renders += 1;
+            self.title = format!("title of {}", self.html);
+            if self.html.contains("<img>") {
+                self.wanted.push("https://img.example/pixel.png".into());
+            }
+        }
+    }
+}
+
+impl Engine for Fake {
+    fn update(&mut self) {}
+    fn render(&mut self) {
+        self.views.values_mut().for_each(FakeView::render);
+    }
+    fn request_render(&mut self, id: ViewId) {
+        if let Some(view) = self.views.get_mut(&id) {
+            view.render();
+        }
+    }
+    fn new_view(&mut self, _: Size<u32>, content: Option<PageType>) -> ViewId {
+        let id = self.views.keys().last().map_or(0, |id| id + 1);
+        self.views.insert(id, FakeView::default());
+        if let Some(page) = content {
+            self.goto(id, page);
+            self.request_render(id);
+        }
+        id
+    }
+    fn remove_view(&mut self, id: ViewId) {
+        self.views.remove(&id);
+    }
+    fn resize(&mut self, _: Size<u32>) {
+        self.views.values_mut().for_each(|view| view.dirty = true);
+    }
+    fn handles_urls(&self) -> bool {
+        self.native_urls
+    }
+    fn handle_keyboard_event(&mut self, _: ViewId, _: keyboard::Event) {}
+    fn handle_mouse_event(&mut self, _: ViewId, _: Point, _: mouse::Event) {}
+    fn scroll(&mut self, _: ViewId, _: mouse::ScrollDelta) {}
+    fn goto(&mut self, id: ViewId, page: PageType) {
+        let Some(view) = self.views.get_mut(&id) else {
+            return;
+        };
+        match page {
+            PageType::Url(url) => view.url = url,
+            PageType::Html(html) => {
+                view.html = html;
+                view.dirty = true;
+                view.wanted.clear();
+                view.staged.clear();
+                view.shown.clear();
+            }
+        }
+    }
+    fn refresh(&mut self, id: ViewId) {
+        self.view(id).refreshes += 1;
+    }
+    fn go_forward(&mut self, _: ViewId) {}
+    fn go_back(&mut self, _: ViewId) {}
+    fn get_url(&self, id: ViewId) -> String {
+        self.views[&id].url.clone()
+    }
+    fn get_title(&self, id: ViewId) -> String {
+        self.views[&id].title.clone()
+    }
+    fn get_cursor(&self, _: ViewId) -> mouse::Interaction {
+        mouse::Interaction::Idle
+    }
+    fn get_view(&self, _: ViewId) -> &ImageInfo {
+        &self.frame
+    }
+    fn take_anchor_click(&mut self, id: ViewId) -> Option<String> {
+        self.view(id).clicked.take()
+    }
+    fn scroll_to_fragment(&mut self, id: ViewId, fragment: &str) -> bool {
+        let view = self.view(id);
+        assert!(!view.dirty, "elements are only known after rendering");
+        view.scrolled_to = Some(fragment.to_string());
+        true
+    }
+    fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
+        let views = self.views.iter_mut();
+        views
+            .flat_map(|(&id, view)| {
+                let wanted = std::mem::take(&mut view.wanted);
+                wanted
+                    .into_iter()
+                    .map(move |src| (id, src, String::new(), false))
+            })
+            .collect()
+    }
+    fn set_css_cache(&mut self, id: ViewId, cache: HashMap<String, String>) {
+        self.view(id).css = cache;
+    }
+    fn load_image_from_bytes(&mut self, id: ViewId, src: &str, _: &[u8], _: bool) {
+        self.view(id).staged.push(src.to_string());
+    }
+    fn flush_staged_images(&mut self, id: ViewId, _: Size<u32>) {
+        let view = self.view(id);
+        view.shown.append(&mut view.staged);
+    }
+}
+
+impl Fake {
+    fn view(&mut self, id: ViewId) -> &mut FakeView {
+        self.views.get_mut(&id).unwrap()
+    }
+}
+
+type Log = Arc<Mutex<Vec<String>>>;
+type Task = iced::Task<String>;
+
+/// Both webviews behind one interface, so that every test runs on each. Mapped actions and
+/// callbacks are logged. Tasks aren't run: iced has no public way to, and it would need the
+/// network.
+trait Webview: Sized {
+    fn new() -> Self;
+    fn with_mapper(self, log: &Log) -> Self;
+    fn with_callbacks(self, log: &Log) -> Self;
+    fn engine(&mut self) -> &mut Fake;
+    fn loads(&mut self) -> &mut Loads;
+    /// Creates a view and, in `basic`, makes it the current one.
+    fn create(&mut self, page: PageType) -> ViewId;
+    fn close(&mut self, id: ViewId);
+    fn go_to(&mut self, id: ViewId, url: &str) -> Task;
+    fn refresh(&mut self, id: ViewId) -> Task;
+    fn click(&mut self, id: ViewId);
+    fn press_key(&mut self, id: ViewId);
+    fn resize(&mut self, size: Size<u32>);
+    fn scale(&mut self, factor: f32);
+    fn tick(&mut self) -> Task;
+    fn page_arrives(&mut self, id: ViewId, url: &str, result: FetchHtmlResult, epoch: u64);
+    fn image_arrives(&mut self, id: ViewId, src: &str, result: Result<Vec<u8>, String>, epoch: u64);
+    fn url(&self, id: ViewId) -> String;
+    fn title(&self, id: ViewId) -> String;
+
+    fn view(&mut self, id: ViewId) -> &mut FakeView {
+        self.engine().view(id)
+    }
+    fn load(&mut self, id: ViewId) -> &mut Load {
+        self.loads().get_mut(&id).unwrap()
+    }
+    fn epoch(&mut self, id: ViewId) -> u64 {
+        self.load(id).epoch
+    }
+    fn page(&mut self, id: ViewId, url: &str, html: &str, epoch: u64) {
+        self.page_arrives(id, url, Ok((html.to_string(), HashMap::new())), epoch);
+    }
+    fn image(&mut self, id: ViewId, src: &str, epoch: u64) {
+        self.image_arrives(id, src, Ok(Vec::new()), epoch);
+    }
+    /// Lets the page find images, and a tick fetch them. Returns how many were requested.
+    fn find_images(&mut self, id: ViewId, count: usize) -> usize {
+        let wanted = (0..count).map(|i| format!("https://img.example/{i}.png"));
+        self.view(id).wanted.extend(wanted);
+        self.tick().units()
+    }
+}
+
+fn key_press() -> keyboard::Event {
+    keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty())
+}
+
+const RELEASE: mouse::Event = mouse::Event::ButtonReleased(mouse::Button::Left);
+
+type Basic = basic::WebView<Fake, String>;
+
+impl Basic {
+    fn show(&mut self, id: ViewId) {
+        let index = self.engine.views.keys().position(|&key| key == id);
+        let _ = self.update(basic::Action::ChangeView(index.unwrap() as u32));
+    }
+}
+
+impl Webview for Basic {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn with_mapper(self, log: &Log) -> Self {
+        let log = Arc::clone(log);
+        self.on_action(move |action| {
+            if let basic::Action::GoToUrl(url) = action {
+                log.lock().unwrap().push(format!("go to {url}"));
+            }
+            String::new()
+        })
+    }
+    fn with_callbacks(self, log: &Log) -> Self {
+        let (urls, titles) = (Arc::clone(log), Arc::clone(log));
+        self.on_url_change(move |url| {
+            urls.lock().unwrap().push(format!("url {url}"));
+            String::new()
+        })
+        .on_title_change(move |title| {
+            titles.lock().unwrap().push(title);
+            String::new()
+        })
+    }
+    fn engine(&mut self) -> &mut Fake {
+        &mut self.engine
+    }
+    fn loads(&mut self) -> &mut Loads {
+        &mut self.loads
+    }
+    fn create(&mut self, page: PageType) -> ViewId {
+        let _ = self.update(basic::Action::CreateView(page));
+        let id = *self.engine.views.keys().last().unwrap();
+        self.show(id);
+        id
+    }
+    fn close(&mut self, id: ViewId) {
+        self.show(id);
+        let _ = self.update(basic::Action::CloseCurrentView);
+    }
+    fn go_to(&mut self, id: ViewId, url: &str) -> Task {
+        self.show(id);
+        self.update(basic::Action::GoToUrl(Url::parse(url).unwrap()))
+    }
+    fn refresh(&mut self, id: ViewId) -> Task {
+        self.show(id);
+        self.update(basic::Action::Refresh)
+    }
+    fn click(&mut self, id: ViewId) {
+        self.show(id);
+        let _ = self.update(basic::Action::SendMouseEvent(RELEASE, Point::ORIGIN));
+    }
+    fn press_key(&mut self, id: ViewId) {
+        self.show(id);
+        let _ = self.update(basic::Action::SendKeyboardEvent(key_press()));
+    }
+    fn resize(&mut self, size: Size<u32>) {
+        let _ = self.update(basic::Action::Resize(size));
+    }
+    fn scale(&mut self, factor: f32) {
+        let _ = self.update(basic::Action::SetScaleFactor(factor));
+    }
+    fn tick(&mut self) -> Task {
+        self.update(basic::Action::Update)
+    }
+    fn page_arrives(&mut self, id: ViewId, url: &str, result: FetchHtmlResult, epoch: u64) {
+        let _ = self.update(basic::Action::FetchComplete(id, url.into(), result, epoch));
+    }
+    fn image_arrives(
+        &mut self,
+        id: ViewId,
+        src: &str,
+        result: Result<Vec<u8>, String>,
+        epoch: u64,
+    ) {
+        let action = basic::Action::ImageFetchComplete(id, src.into(), result, false, epoch);
+        let _ = self.update(action);
+    }
+    fn url(&self, _: ViewId) -> String {
+        self.current_url().to_string()
+    }
+    fn title(&self, _: ViewId) -> String {
+        self.current_title().to_string()
+    }
+}
+
+type Advanced = advanced::WebView<Fake, String>;
+
+impl Webview for Advanced {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn with_mapper(self, log: &Log) -> Self {
+        let log = Arc::clone(log);
+        self.on_action(move |action| {
+            if let advanced::Action::GoToUrl(_, url) = action {
+                log.lock().unwrap().push(format!("go to {url}"));
+            }
+            String::new()
+        })
+    }
+    fn with_callbacks(self, log: &Log) -> Self {
+        let (urls, titles) = (Arc::clone(log), Arc::clone(log));
+        self.on_url_change(move |_, url| {
+            urls.lock().unwrap().push(format!("url {url}"));
+            String::new()
+        })
+        .on_title_change(move |_, title| {
+            titles.lock().unwrap().push(title);
+            String::new()
+        })
+    }
+    fn engine(&mut self) -> &mut Fake {
+        &mut self.engine
+    }
+    fn loads(&mut self) -> &mut Loads {
+        &mut self.loads
+    }
+    fn create(&mut self, page: PageType) -> ViewId {
+        let _ = self.update(advanced::Action::CreateView(page));
+        *self.engine.views.keys().last().unwrap()
+    }
+    fn close(&mut self, id: ViewId) {
+        let _ = self.update(advanced::Action::CloseView(id));
+    }
+    fn go_to(&mut self, id: ViewId, url: &str) -> Task {
+        self.update(advanced::Action::GoToUrl(id, Url::parse(url).unwrap()))
+    }
+    fn refresh(&mut self, id: ViewId) -> Task {
+        self.update(advanced::Action::Refresh(id))
+    }
+    fn click(&mut self, id: ViewId) {
+        let _ = self.update(advanced::Action::SendMouseEvent(id, RELEASE, Point::ORIGIN));
+    }
+    fn press_key(&mut self, id: ViewId) {
+        let _ = self.update(advanced::Action::SendKeyboardEvent(id, key_press()));
+    }
+    fn resize(&mut self, size: Size<u32>) {
+        let _ = self.update(advanced::Action::Resize(size));
+    }
+    fn scale(&mut self, factor: f32) {
+        let _ = self.update(advanced::Action::SetScaleFactor(factor));
+    }
+    fn tick(&mut self) -> Task {
+        self.update(advanced::Action::UpdateAll)
+    }
+    fn page_arrives(&mut self, id: ViewId, url: &str, result: FetchHtmlResult, epoch: u64) {
+        let action = advanced::Action::FetchComplete(id, url.into(), result, epoch);
+        let _ = self.update(action);
+    }
+    fn image_arrives(
+        &mut self,
+        id: ViewId,
+        src: &str,
+        result: Result<Vec<u8>, String>,
+        epoch: u64,
+    ) {
+        let action = advanced::Action::ImageFetchComplete(id, src.into(), result, false, epoch);
+        let _ = self.update(action);
+    }
+    fn url(&self, id: ViewId) -> String {
+        self.url_for(id).unwrap().to_string()
+    }
+    fn title(&self, id: ViewId) -> String {
+        self.title_for(id).unwrap().to_string()
+    }
+}
+
+macro_rules! on_both {
+    ($($name:ident)*) => {
+        mod in_basic {
+            $(#[test] fn $name() { super::$name::<super::Basic>(); })*
+        }
+        mod in_advanced {
+            $(#[test] fn $name() { super::$name::<super::Advanced>(); })*
+        }
+    };
+}
+
+on_both! {
+    slow_page_does_not_replace_a_newer_one
+    page_changes_as_a_whole
+    failed_page_shows_an_error
+    late_images_are_dropped
+    images_show_when_the_last_one_ends
+    images_show_after_a_second
+    background_view_shows_its_images
+    image_limit_is_per_view_and_page
+    closing_during_a_fetch
+    refresh_while_loading_fetches_the_pending_page
+    refresh_fetches_a_url_again
+    refresh_of_html_stays_local
+    engine_with_url_support_navigates_itself
+    callbacks_run_after_the_action
+    url_and_title_without_callbacks
+    link_goes_through_the_mapper
+    link_without_a_mapper_is_followed
+    link_on_the_same_page_scrolls
+    fragment_is_scrolled_to
+    without_a_mapper_images_are_dropped
+    session_without_a_tick
+}
+
+const A: &str = "https://a.example/";
+const B: &str = "https://b.example/";
+
+fn html(html: &str) -> PageType {
+    PageType::Html(html.to_string())
+}
+
+fn mapped<W: Webview>() -> W {
+    W::new().with_mapper(&Log::default())
+}
+
+/// A view that shows page A.
+fn showing_a<W: Webview>(webview: &mut W) -> ViewId {
+    let id = webview.create(PageType::Url(A.into()));
+    let epoch = webview.epoch(id);
+    webview.page(id, A, "page a", epoch);
+    assert_eq!(webview.view(id).html, "page a");
+    id
+}
+
+fn slow_page_does_not_replace_a_newer_one<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(html("start"));
+    let _ = webview.go_to(id, A);
+    let epoch_a = webview.epoch(id);
+    let _ = webview.go_to(id, B);
+    let epoch_b = webview.epoch(id);
+
+    webview.page(id, B, "page b", epoch_b);
+    webview.page(id, A, "page a", epoch_a);
+    assert_eq!(webview.view(id).html, "page b");
+    assert_eq!(webview.url(id), B);
+
+    let _ = webview.go_to(id, A);
+    let epoch_a = webview.epoch(id);
+    let _ = webview.go_to(id, B);
+    webview.page(id, A, "page a", epoch_a);
+    assert_eq!(webview.view(id).html, "page b");
+    assert_eq!(webview.load(id).pending.as_deref(), Some(B));
+}
+
+fn page_changes_as_a_whole<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = showing_a(&mut webview);
+    assert_eq!(webview.go_to(id, B).units(), 1);
+    assert_eq!(webview.view(id).url, A);
+    assert_eq!(webview.view(id).html, "page a");
+    assert_eq!(webview.url(id), A);
+
+    let css = HashMap::from([("a.css".to_string(), "p{}".to_string())]);
+    let epoch = webview.epoch(id);
+    let redirected = "https://b.example/new";
+    webview.page_arrives(id, redirected, Ok(("page b".into(), css.clone())), epoch);
+    assert_eq!(webview.view(id).url, redirected);
+    assert_eq!(webview.view(id).html, "page b");
+    assert_eq!(webview.view(id).css, css);
+    assert_eq!(webview.url(id), redirected);
+}
+
+fn failed_page_shows_an_error<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = showing_a(&mut webview);
+    webview.view(id).css = HashMap::from([(String::new(), String::new())]);
+    let _ = webview.go_to(id, B);
+    let epoch = webview.epoch(id);
+    webview.page_arrives(id, B, Err("<timed out>".into()), epoch);
+    assert_eq!(webview.url(id), B);
+    assert!(webview.view(id).html.contains("&lt;timed out&gt;"));
+    assert!(webview.view(id).css.is_empty());
+    assert!(webview.load(id).pending.is_none());
+}
+
+fn late_images_are_dropped<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = showing_a(&mut webview);
+    assert_eq!(webview.find_images(id, 1), 1);
+    let shown = webview.epoch(id);
+    let _ = webview.go_to(id, B);
+    assert_eq!(webview.find_images(id, 1), 1);
+    let waiting = webview.epoch(id);
+
+    webview.page(id, B, "page b", waiting);
+    assert_eq!(webview.find_images(id, 1), 1);
+    webview.image(id, "of a", shown);
+    webview.image(id, "of a, requested while b was loading", waiting);
+    assert!(webview.view(id).staged.is_empty());
+    assert_eq!(webview.load(id).inflight, 1);
+
+    let epoch = webview.epoch(id);
+    webview.image(id, "of b", epoch);
+    let _ = webview.tick();
+    assert_eq!(webview.view(id).shown, ["of b"]);
+}
+
+fn images_show_when_the_last_one_ends<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(html("page"));
+    let other = webview.create(html("other"));
+    webview.find_images(id, 3);
+    webview.find_images(other, 1);
+    let epoch = webview.epoch(id);
+
+    webview.image(id, "1", epoch);
+    webview.image(id, "2", epoch);
+    let _ = webview.tick();
+    assert!(webview.view(id).shown.is_empty());
+
+    webview.image_arrives(id, "3", Err("404".into()), epoch);
+    let _ = webview.tick();
+    assert_eq!(webview.view(id).shown, ["1", "2"]);
+    assert_eq!(webview.load(other).inflight, 1);
+}
+
+fn images_show_after_a_second<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(html("page"));
+    webview.find_images(id, 2);
+    let epoch = webview.epoch(id);
+    webview.image(id, "1", epoch);
+    let _ = webview.tick();
+    assert!(webview.view(id).shown.is_empty());
+
+    let since = webview.load(id).staged_since.as_mut().unwrap();
+    *since = since.checked_sub(FLUSH_DELAY).unwrap();
+    let _ = webview.tick();
+    assert_eq!(webview.view(id).shown, ["1"]);
+    assert!(webview.load(id).staged_since.is_none());
+}
+
+fn background_view_shows_its_images<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let background = webview.create(html("page"));
+    webview.find_images(background, 1);
+    webview.create(html("in front"));
+    let epoch = webview.epoch(background);
+    webview.image(background, "1", epoch);
+    let _ = webview.tick();
+    assert_eq!(webview.view(background).shown, ["1"]);
+}
+
+fn image_limit_is_per_view_and_page<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let first = showing_a(&mut webview);
+    let second = webview.create(html("second"));
+    assert_eq!(webview.find_images(first, MAX_IMAGES + 1), MAX_IMAGES);
+    assert_eq!(webview.find_images(second, 1), 1);
+    assert_eq!(webview.find_images(first, 1), 0);
+    let budget = Arc::clone(&webview.load(first).budget);
+    assert!(!Arc::ptr_eq(&budget, &webview.load(second).budget));
+
+    let _ = webview.go_to(first, B);
+    let epoch = webview.epoch(first);
+    webview.page(first, B, "page b", epoch);
+    assert_eq!(webview.find_images(first, 1), 1);
+    assert!(!Arc::ptr_eq(&budget, &webview.load(first).budget));
+}
+
+fn closing_during_a_fetch<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let other = webview.create(html("other"));
+    let id = showing_a(&mut webview);
+    webview.find_images(id, 1);
+    let images = webview.epoch(id);
+    let _ = webview.go_to(id, B);
+    let page = webview.epoch(id);
+
+    webview.close(id);
+    webview.image(id, "1", images);
+    webview.page(id, B, "page b", page);
+    webview.page(id, B, "page b", 0);
+    assert_eq!(webview.loads().keys().collect::<Vec<_>>(), [&other]);
+    assert_eq!(webview.engine().views.len(), 1);
+    assert_eq!(webview.view(other).html, "other");
+}
+
+fn refresh_while_loading_fetches_the_pending_page<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(PageType::Url(A.into()));
+    assert_eq!(webview.refresh(id).units(), 1);
+    assert_eq!(webview.view(id).refreshes, 0);
+    let epoch = webview.epoch(id);
+    webview.page(id, A, "page a", epoch);
+    assert_eq!(webview.view(id).html, "page a");
+
+    let _ = webview.go_to(id, B);
+    assert_eq!(webview.refresh(id).units(), 1);
+    assert_eq!(webview.load(id).pending.as_deref(), Some(B));
+}
+
+fn refresh_fetches_a_url_again<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = showing_a(&mut webview);
+    assert_eq!(webview.refresh(id).units(), 1);
+    assert_eq!(webview.load(id).pending.as_deref(), Some(A));
+    let epoch = webview.epoch(id);
+    webview.page(id, A, "newer page a", epoch);
+    assert_eq!(webview.view(id).html, "newer page a");
+    assert_eq!(webview.view(id).refreshes, 0);
+}
+
+fn refresh_of_html_stays_local<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(html("page"));
+    webview.find_images(id, 1);
+    let epoch = webview.epoch(id);
+    assert_eq!(webview.refresh(id).units(), 0);
+    assert_eq!(webview.view(id).refreshes, 1);
+    webview.image(id, "from before", epoch);
+    assert!(webview.view(id).staged.is_empty());
+}
+
+fn engine_with_url_support_navigates_itself<W: Webview>() {
+    let mut webview = mapped::<W>();
+    webview.engine().native_urls = true;
+    let id = webview.create(PageType::Url(A.into()));
+    assert_eq!(webview.view(id).url, A);
+    assert_eq!(webview.go_to(id, B).units(), 0);
+    assert_eq!(webview.url(id), B);
+    assert_eq!(webview.refresh(id).units(), 0);
+    assert_eq!(webview.view(id).refreshes, 1);
+}
+
+fn callbacks_run_after_the_action<W: Webview>() {
+    let log = Log::default();
+    let mut webview = mapped::<W>().with_callbacks(&log);
+    let id = showing_a(&mut webview);
+    assert_eq!(
+        log.lock().unwrap()[..],
+        [format!("url {A}"), "title of page a".into()]
+    );
+
+    log.lock().unwrap().clear();
+    let _ = webview.go_to(id, B);
+    assert!(log.lock().unwrap().is_empty());
+    let epoch = webview.epoch(id);
+    webview.page(id, B, "page b", epoch);
+    let _ = webview.tick();
+    assert_eq!(
+        log.lock().unwrap()[..],
+        [format!("url {B}"), "title of page b".into()]
+    );
+}
+
+fn url_and_title_without_callbacks<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = showing_a(&mut webview);
+    assert_eq!(webview.url(id), A);
+    assert_eq!(webview.title(id), "title of page a");
+}
+
+fn link_goes_through_the_mapper<W: Webview>() {
+    let log = Log::default();
+    let mut webview = W::new().with_mapper(&log);
+    let id = showing_a(&mut webview);
+    for input in [W::click, W::press_key] {
+        webview.view(id).clicked = Some("/next".into());
+        input(&mut webview, id);
+        let action = log.lock().unwrap().pop();
+        assert_eq!(action.as_deref(), Some("go to https://a.example/next"));
+        assert!(webview.load(id).pending.is_none());
+    }
+}
+
+fn link_without_a_mapper_is_followed<W: Webview>() {
+    for input in [W::click, W::press_key] {
+        let mut webview = W::new();
+        webview.engine().native_urls = true;
+        let id = webview.create(PageType::Url(A.into()));
+        webview.view(id).clicked = Some(B.into());
+        input(&mut webview, id);
+        assert_eq!(webview.view(id).url, B);
+    }
+}
+
+fn link_on_the_same_page_scrolls<W: Webview>() {
+    let log = Log::default();
+    let mut webview = W::new().with_mapper(&log);
+    let id = showing_a(&mut webview);
+    webview.view(id).clicked = Some("#part".into());
+    webview.click(id);
+    assert_eq!(webview.view(id).scrolled_to.as_deref(), Some("part"));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+fn fragment_is_scrolled_to<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(PageType::Url(A.into()));
+    let epoch = webview.epoch(id);
+    webview.page(id, "https://a.example/#part", "page a", epoch);
+    assert_eq!(webview.view(id).scrolled_to.as_deref(), Some("part"));
+}
+
+fn without_a_mapper_images_are_dropped<W: Webview>() {
+    let mut webview = W::new();
+    let id = webview.create(html("page"));
+    assert_eq!(webview.find_images(id, 1), 0);
+    assert!(webview.view(id).wanted.is_empty());
+    assert_eq!(webview.load(id).inflight, 0);
+}
+
+fn session_without_a_tick<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(html("mail <img>"));
+    webview.resize(Size::new(300, 200));
+    webview.scale(2.0);
+    webview.click(id);
+    webview.press_key(id);
+    // A refresh starts counting again.
+    assert!(!webview.view(id).wanted.is_empty());
+    assert_eq!(webview.load(id).fetched, 0);
+    let _ = webview.refresh(id);
+    assert_eq!(webview.title(id), "title of mail <img>");
+    assert!(!webview.view(id).wanted.is_empty());
+    assert_eq!(webview.load(id).fetched, 0);
+
+    let _ = webview.go_to(id, A);
+    let epoch = webview.epoch(id);
+    webview.page(id, A, "page a <img>", epoch);
+    webview.click(id);
+    assert_eq!(webview.title(id), "title of page a <img>");
+    assert_eq!(webview.view(id).wanted.len(), 1);
+    assert_eq!(webview.load(id).fetched, 0);
+}
+
+/// `basic` alone also renders at once after creating, changing and resizing.
+#[test]
+fn basic_renders_without_a_tick() {
+    let mut webview = Basic::default();
+    let _ = webview.update(basic::Action::CreateView(html("mail")));
+    assert_eq!(webview.engine.view(0).renders, 1);
+    webview.engine.view(0).dirty = true;
+    let _ = webview.update(basic::Action::ChangeView(0));
+    assert_eq!(webview.engine.view(0).renders, 2);
+    assert_eq!(webview.current_title(), "title of mail");
+    webview.resize(Size::new(300, 200));
+    assert_eq!(webview.engine.view(0).renders, 3);
+    webview.resize(Size::new(300, 200));
+    assert_eq!(webview.engine.view(0).renders, 3);
+}
+
+#[test]
+fn advanced_reports_a_view_when_it_is_created() {
+    let log = Log::default();
+    let mut webview = Advanced::new().with_callbacks(&log);
+    webview.engine.native_urls = true;
+    webview.create(PageType::Url(A.into()));
+    assert_eq!(log.lock().unwrap()[..], [format!("url {A}")]);
+}
+
+#[test]
+fn advanced_updates_images_with_a_single_view_too() {
+    let mut webview = mapped::<Advanced>();
+    let id = webview.create(html("<img>"));
+    assert_eq!(webview.update(advanced::Action::Update(id)).units(), 1);
+    webview.image(id, "1", 0);
+    let _ = webview.update(advanced::Action::Update(id));
+    assert_eq!(webview.engine.view(id).shown, ["1"]);
+}

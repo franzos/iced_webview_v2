@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
@@ -123,11 +123,13 @@ pub(crate) async fn fetch(
 }
 
 /// Fetch a page. Returns its URL after redirects, or the requested one on error, with the
-/// HTML and a cache of its stylesheets by URL for the engine's `import_css` callback.
+/// HTML and a cache of its stylesheets by URL for the engine's `import_css` callback. The
+/// cache stays empty unless `css` is set.
 pub(crate) async fn fetch_html(
     page_url: String,
+    css: bool,
 ) -> (String, Result<(String, HashMap<String, String>), String>) {
-    match load_page(&page_url, Instant::now() + LOAD_TIME).await {
+    match load_page(&page_url, css, Instant::now() + LOAD_TIME).await {
         Ok((url, html, css_cache)) => (url.into(), Ok((html, css_cache))),
         Err(e) => (page_url, Err(e)),
     }
@@ -135,6 +137,7 @@ pub(crate) async fn fetch_html(
 
 async fn load_page(
     page_url: &str,
+    css: bool,
     deadline: Instant,
 ) -> Result<(Url, String, HashMap<String, String>), String> {
     let requested = Url::parse(page_url).map_err(|e| e.to_string())?;
@@ -154,6 +157,9 @@ async fn load_page(
         _ => return Err(format!("unsupported content type: {mime}")),
     };
 
+    if !css {
+        return Ok((body.url, html, HashMap::new()));
+    }
     let links = extract_stylesheet_links(&html, &base_url(&html, &body.url));
     let css_cache = fetch_stylesheets(links, deadline).await;
     Ok((body.url, html, css_cache))
@@ -200,13 +206,15 @@ async fn fetch_css(url: &Url, deadline: Instant) -> Option<String> {
         .then(|| decode(&body.bytes, content_type, Some(UTF_8)))
 }
 
-/// Fetch an image URL and return the raw bytes.
-pub(crate) async fn fetch_image(url: String) -> Result<Vec<u8>, String> {
-    let url = Url::parse(&url).map_err(|e| e.to_string())?;
+/// Fetch an image. `budget` holds the bytes left for all images of its page.
+pub(crate) async fn fetch_image(url: Url, budget: Arc<AtomicUsize>) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + LOAD_TIME;
-    fetch(url, HeaderMap::new(), MAX_IMAGE_SIZE, None, deadline)
-        .await
-        .map(|body| body.bytes)
+    let headers = HeaderMap::new();
+    let body = fetch(url, headers, MAX_IMAGE_SIZE, Some(&budget), deadline).await?;
+    if !body.status.is_success() {
+        return Err(format!("HTTP status {}", body.status));
+    }
+    Ok(body.bytes)
 }
 
 /// Decode by byte order mark, then `Content-Type`, then `declared`. Without any of them it's
@@ -367,7 +375,6 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::Arc;
     use std::thread;
 
     fn page() -> Url {
@@ -656,7 +663,7 @@ mod tests {
         url: &Url,
         deadline: Instant,
     ) -> Result<(Url, String, HashMap<String, String>), String> {
-        block_on(load_page(url.as_str(), deadline))
+        block_on(load_page(url.as_str(), true, deadline))
     }
 
     #[test]
@@ -669,7 +676,7 @@ mod tests {
         });
         for (requested, expected) in [("old", "new/page"), ("old#part", "new/page#part")] {
             let requested = server.join(requested).unwrap();
-            let (url, result) = block_on(fetch_html(requested.into()));
+            let (url, result) = block_on(fetch_html(requested.into(), true));
             assert_eq!(url, server.join(expected).unwrap().as_str());
             let css = result.unwrap().1;
             assert_eq!(css[server.join("new/a.css").unwrap().as_str()], "p{}");
@@ -694,7 +701,7 @@ mod tests {
 
     #[test]
     fn error_keeps_requested_url() {
-        let (url, result) = block_on(fetch_html("http://[".into()));
+        let (url, result) = block_on(fetch_html("http://[".into(), true));
         assert_eq!(url, "http://[");
         assert!(result.is_err());
     }
@@ -774,6 +781,32 @@ mod tests {
         let (_, _, css) = load(&server, soon()).unwrap();
         assert_eq!(css.len(), 2);
         assert_eq!(requests.load(Ordering::Relaxed), MAX_STYLESHEETS);
+    }
+
+    #[test]
+    fn stylesheets_are_optional() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let server = serve(move |_, _, stream| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            send(stream, "200 OK", "", "<link rel=stylesheet href=a.css>");
+        });
+        let (_, result) = block_on(fetch_html(server.into(), false));
+        assert!(result.unwrap().1.is_empty());
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn image_needs_a_success_status_and_budget() {
+        let server = serve(|path, _, stream| match path {
+            "/ok" => send(stream, "200 OK", "", "12345"),
+            _ => send(stream, "404 Not Found", "", "12345"),
+        });
+        let budget = Arc::new(AtomicUsize::new(12));
+        let image = |path| block_on(fetch_image(server.join(path).unwrap(), Arc::clone(&budget)));
+        assert_eq!(image("ok").unwrap(), b"12345");
+        assert!(image("missing").unwrap_err().contains("404"));
+        assert!(image("ok").unwrap_err().contains("budget"));
     }
 
     #[test]
