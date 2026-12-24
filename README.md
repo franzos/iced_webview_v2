@@ -139,7 +139,7 @@ Handled transparently — `webview.view()` returns the right widget type based o
 - Rust 1.93+, which iced needs, or 1.96+ with Blitz
 - litehtml requires `clang`/`libclang` for building `litehtml-sys`
 - Servo requires `fontconfig`, `make`, `cmake`, `clang` (recent version), and `nasm` at build time
-- CEF downloads the Chromium Embedded Framework binary (~200-300 MB) at build time; requires subprocess handling (see below)
+- CEF downloads the Chromium Embedded Framework binary (about 320 MB, 1.5 GB unpacked) at build time, into `CEF_PATH` if it's set, which the app then needs at run time too; requires subprocess handling (see below)
 - CEF on Guix: use `manifest-cef.scm` with FHS emulation:
   ```sh
   guix shell --container --emulate-fhs --network \
@@ -224,6 +224,8 @@ Blitz and litehtml are not full browsers — there's no JavaScript, and renderin
 ### CEF
 
 - **Multi-process mode** — CEF runs with standard multi-process architecture (renderer, GPU, utility subprocesses). On non-FHS systems (Guix, Nix), use an FHS-emulated container (`guix shell --container --emulate-fhs`) so subprocesses can find `.pak` resources, `icudtl.dat`, and shared libraries at standard paths. Call `cef_subprocess_check()` at the top of `main()`.
+- **Sandbox** — on Linux, Chromium's sandbox is on. It needs unprivileged user namespaces, which also work in the Guix container. Where they are restricted, as on recent Ubuntu, Chromium ends the process instead of returning an error. Pass `Cef::try_new_without_sandbox()` to `WebView::with_engine` there. Without the sandbox, a page that exploits a bug in Chromium has the rights of the app.
+- **Popups** — `window.open()` and links with `target=_blank` do nothing. The list of an open `<select>` isn't drawn, but the arrow keys and Enter work.
 - **Large runtime** — ships ~200-300 MB of Chromium binaries alongside your application.
 - **Not Rust-native** — C++ under the hood, Rust bindings via [cef-rs](https://github.com/tauri-apps/cef-rs).
 - **CEF binary download** — the `cef-dll-sys` build script downloads the CEF binary distribution at build time.

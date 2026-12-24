@@ -75,7 +75,7 @@ euclid = { version = "0.22", optional = true }
 dpi = { version = "0.1", optional = true }
 
 # CEF engine deps
-cef = { version = "145", default-features = false, optional = true }
+cef = { version = "156", default-features = false, optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }

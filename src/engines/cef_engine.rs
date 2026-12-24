@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 use std::os::raw::c_int;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use iced::keyboard;
+use iced::keyboard::{self, key::Named};
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 
@@ -48,13 +49,11 @@ wrap_app! {
                     );
                 }
 
-                // OSR delivers pixels via on_paint() — GPU compositing
-                // inside CEF isn't needed. Disable it and run any
-                // remaining GL calls in-process so the GPU subprocess
-                // doesn't need real driver access (containers, Flatpak).
+                // OSR delivers pixels via on_paint(), so GPU compositing
+                // inside CEF isn't needed. Containers and Flatpak may have
+                // no driver access either.
                 cmd.append_switch(Some(&CefString::from("disable-gpu")));
                 cmd.append_switch(Some(&CefString::from("disable-gpu-compositing")));
-                cmd.append_switch(Some(&CefString::from("in-process-gpu")));
             }
         }
     }
@@ -94,12 +93,16 @@ wrap_render_handler! {
         fn on_paint(
             &self,
             _browser: Option<&mut Browser>,
-            _type_: PaintElementType,
+            type_: PaintElementType,
             _dirty_rects: Option<&[Rect]>,
             buffer: *const u8,
             width: c_int,
             height: c_int,
         ) {
+            // The list of a `<select>` comes as a picture of its own.
+            if type_ != PaintElementType::VIEW {
+                return;
+            }
             let w = width as usize;
             let h = height as usize;
             let Some(len) = (w.checked_mul(h)).and_then(|n| n.checked_mul(4)) else {
@@ -126,11 +129,12 @@ wrap_display_handler! {
         fn on_address_change(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            if let Some(url) = url {
-                self.shared.borrow_mut().url = Some(url.to_string());
+            let is_main = frame.is_some_and(|frame| frame.is_main() == 1);
+            if let Some(url) = url.filter(|_| is_main) {
+                self.shared.borrow_mut().url = Some(reported_url(url.to_string()));
             }
         }
 
@@ -157,14 +161,52 @@ wrap_display_handler! {
     }
 }
 
-wrap_life_span_handler! {
-    struct OsrLifeSpanHandler {
+wrap_load_handler! {
+    struct OsrLoadHandler {
         shared: Rc<RefCell<SharedState>>,
     }
 
+    impl LoadHandler {
+        // `on_address_change` isn't called for Chromium's error page.
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            _error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            let is_main = frame.is_some_and(|frame| frame.is_main() == 1);
+            if let Some(url) = failed_url.filter(|_| is_main && error_code != Errorcode::ABORTED) {
+                self.shared.borrow_mut().url = Some(reported_url(url.to_string()));
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct OsrLifeSpanHandler;
+
     impl LifeSpanHandler {
-        fn on_after_created(&self, _browser: Option<&mut Browser>) {}
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {}
+        // A popup would open a window of its own.
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: c_int,
+            _target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut c_int>,
+        ) -> c_int {
+            1
+        }
     }
 }
 
@@ -173,6 +215,7 @@ wrap_client! {
         render_handler: RenderHandler,
         display_handler: DisplayHandler,
         life_span_handler: LifeSpanHandler,
+        load_handler: LoadHandler,
     }
 
     impl Client {
@@ -187,6 +230,10 @@ wrap_client! {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(self.life_span_handler.clone())
         }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load_handler.clone())
+        }
     }
 }
 
@@ -199,6 +246,20 @@ struct CefView {
     last_frame: ImageInfo,
     needs_render: bool,
     size: Size<u32>,
+    /// Where the cursor was last, in logical pixels.
+    cursor_position: Point,
+    /// Event flags of the pressed mouse buttons.
+    buttons: u32,
+}
+
+impl CefView {
+    fn mouse_event(&self, modifiers: u32) -> MouseEvent {
+        MouseEvent {
+            x: self.cursor_position.x as c_int,
+            y: self.cursor_position.y as c_int,
+            modifiers: modifiers | self.buttons,
+        }
+    }
 }
 
 /// Full browser engine backed by [CEF/Chromium](https://github.com/tauri-apps/cef-rs)
@@ -210,9 +271,11 @@ struct CefView {
 ///
 /// ## Sandbox
 ///
-/// The Chromium sandbox is disabled (`no_sandbox`) — renderer processes run
-/// without OS-level isolation, so this engine is not suitable for rendering
-/// untrusted web content as-is.
+/// On Linux the Chromium sandbox is on. It needs unprivileged user namespaces.
+/// Where they are restricted, as on recent Ubuntu, Chromium ends the process
+/// instead of returning an error. [`Cef::try_new_without_sandbox`] starts
+/// without the sandbox, and a page that exploits a bug in Chromium then has
+/// the rights of the app. On other systems the sandbox is off.
 ///
 /// ## Lifecycle
 ///
@@ -244,7 +307,9 @@ pub struct Cef {
     views: ViewManager<CefView>,
     scale_factor: f32,
     initialized: bool,
-    mouse_modifiers: u32,
+    /// Event flags of the held modifier keys.
+    modifiers: u32,
+    root_cache_path: PathBuf,
 }
 
 // One-per-process CEF lifecycle state, guarding initialize/shutdown.
@@ -267,7 +332,21 @@ impl Cef {
     /// CEF allows exactly one initialize/shutdown cycle per process:
     /// constructing a second `Cef` while one is alive, or after any `Cef`
     /// has been dropped, returns an error.
+    ///
+    /// Where user namespaces are restricted, as on recent Ubuntu, Chromium ends
+    /// the process instead of returning an error. Use
+    /// [`Cef::try_new_without_sandbox`] there.
     pub fn try_new() -> Result<Self, String> {
+        Self::start(cfg!(target_os = "linux"))
+    }
+
+    /// Like [`Cef::try_new`], but without the Chromium sandbox. A page that
+    /// exploits a bug in Chromium has the rights of the app.
+    pub fn try_new_without_sandbox() -> Result<Self, String> {
+        Self::start(false)
+    }
+
+    fn start(sandbox: bool) -> Result<Self, String> {
         match CEF_STATE.compare_exchange(CEF_NEVER, CEF_ALIVE, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => {}
@@ -288,15 +367,6 @@ impl Cef {
         let _ = api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
         let args = Args::new();
 
-        // Use XDG cache dir or /tmp as root_cache_path to avoid the
-        // "unintended process singleton behavior" warning.
-        let cache_dir = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            format!("{home}/.cache")
-        });
-        let cef_cache = format!("{cache_dir}/iced_webview_cef");
-        let _ = std::fs::create_dir_all(&cef_cache);
-
         // Point CEF to its distribution directory so subprocesses can find
         // libEGL.so, libGLESv2.so, .pak resources, etc. Without this, the
         // GPU process fails to initialize and crashes.
@@ -305,6 +375,10 @@ impl Cef {
             return Err("CEF distribution directory not found".to_string());
         };
         let cef_dir_str = cef_dir.to_string_lossy();
+        let root_cache_path = create_root_cache().map_err(|e| {
+            CEF_STATE.store(CEF_NEVER, Ordering::Release);
+            format!("failed to create a directory for CEF: {e}")
+        })?;
 
         let locales_dir = cef_dir.join("locales");
         let locales_str = locales_dir.to_string_lossy();
@@ -312,8 +386,10 @@ impl Cef {
         let settings = Settings {
             windowless_rendering_enabled: 1,
             external_message_pump: 1,
-            no_sandbox: 1,
-            root_cache_path: CefString::from(cef_cache.as_str()),
+            no_sandbox: c_int::from(!sandbox),
+            // The app's arguments can come from a link, and `--no-sandbox` is one.
+            command_line_args_disabled: 1,
+            root_cache_path: CefString::from(root_cache_path.to_string_lossy().as_ref()),
             framework_dir_path: CefString::from(cef_dir_str.as_ref()),
             resources_dir_path: CefString::from(cef_dir_str.as_ref()),
             locales_dir_path: CefString::from(locales_str.as_ref()),
@@ -332,6 +408,7 @@ impl Cef {
         if result != 1 {
             // A failed cef_initialize cannot be safely retried in-process.
             CEF_STATE.store(CEF_SHUT_DOWN, Ordering::Release);
+            let _ = std::fs::remove_dir_all(&root_cache_path);
             return Err(format!(
                 "CEF initialization failed (cef_initialize returned {result}); \
                  CEF resources (.pak files, icudtl.dat, locales) may be missing from {cef_dir_str}"
@@ -342,7 +419,8 @@ impl Cef {
             views: ViewManager::default(),
             scale_factor: 1.0,
             initialized: result == 1,
-            mouse_modifiers: 0,
+            modifiers: 0,
+            root_cache_path,
         })
     }
 }
@@ -412,6 +490,8 @@ impl Drop for Cef {
         self.views = ViewManager::default();
         if self.initialized {
             shutdown();
+            // Without a `cache_path` nothing in it is of use to the next start.
+            let _ = std::fs::remove_dir_all(&self.root_cache_path);
         }
         CEF_STATE.store(CEF_SHUT_DOWN, Ordering::Release);
     }
@@ -419,7 +499,6 @@ impl Drop for Cef {
 
 fn cursor_type_to_interaction(cursor: CursorType) -> Interaction {
     match cursor {
-        CursorType::POINTER => Interaction::Pointer,
         CursorType::IBEAM => Interaction::Text,
         CursorType::CROSS => Interaction::Crosshair,
         CursorType::HAND => Interaction::Pointer,
@@ -437,6 +516,37 @@ fn cursor_type_to_interaction(cursor: CursorType) -> Interaction {
         CursorType::ZOOMIN => Interaction::ZoomIn,
         CursorType::ZOOMOUT => Interaction::ZoomOut,
         _ => Interaction::Idle,
+    }
+}
+
+/// Create a new directory. Chromium locks it, and a second process would open its page in the
+/// first one. The process id alone isn't unique, containers can share the parent directory.
+fn create_root_cache() -> std::io::Result<PathBuf> {
+    let parent = std::path::absolute(std::env::temp_dir())?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    loop {
+        let time = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let name = format!(
+            "iced_webview_cef_{}_{}",
+            std::process::id(),
+            time.as_nanos()
+        );
+        let path = parent.join(name);
+        match builder.create(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => return result.map(|()| path),
+        }
+    }
+}
+
+/// A `data:` URL is the whole page, and the app only knows it as HTML without a URL.
+fn reported_url(url: String) -> String {
+    if url.starts_with("data:") {
+        "about:blank".to_string()
+    } else {
+        url
     }
 }
 
@@ -493,19 +603,20 @@ impl Engine for Cef {
 
         let render_handler = OsrRenderHandler::new(Rc::clone(&shared));
         let display_handler = OsrDisplayHandler::new(Rc::clone(&shared));
-        let life_span_handler = OsrLifeSpanHandler::new(Rc::clone(&shared));
-        let mut client = OsrClient::new(render_handler, display_handler, life_span_handler);
+        let life_span_handler = OsrLifeSpanHandler::new();
+        let load_handler = OsrLoadHandler::new(Rc::clone(&shared));
+        let mut client = OsrClient::new(
+            render_handler,
+            display_handler,
+            life_span_handler,
+            load_handler,
+        );
 
         let window_info = WindowInfo::default().set_as_windowless(0);
 
         let browser_settings = BrowserSettings {
             windowless_frame_rate: 60,
             ..Default::default()
-        };
-
-        let url_str = match &content {
-            Some(PageType::Url(u)) => u.clone(),
-            _ => String::new(),
         };
 
         let initial_url: CefString = match &content {
@@ -531,12 +642,14 @@ impl Engine for Cef {
         let view = CefView {
             browser,
             shared,
-            url: url_str,
+            url: "about:blank".to_string(),
             title: String::new(),
             cursor: Interaction::Idle,
             last_frame: ImageInfo::blank(w, h),
             needs_render: true,
             size,
+            cursor_position: Point::ORIGIN,
+            buttons: 0,
         };
         self.views.insert(view)
     }
@@ -588,70 +701,73 @@ impl Engine for Cef {
     }
 
     fn handle_keyboard_event(&mut self, id: ViewId, event: keyboard::Event) {
-        self.mouse_modifiers = iced_modifiers_to_cef(&event);
+        let (keyboard::Event::KeyPressed { modifiers, .. }
+        | keyboard::Event::KeyReleased { modifiers, .. }
+        | keyboard::Event::ModifiersChanged(modifiers)) = &event;
+        self.modifiers = modifier_flags(*modifiers);
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
         if let Some(host) = view.browser.host() {
-            if let Some(ke) = iced_keyboard_to_cef(event) {
-                host.send_key_event(Some(&ke));
+            for event in key_events(&event) {
+                host.send_key_event(Some(&event));
             }
         }
     }
 
     fn handle_mouse_event(&mut self, id: ViewId, point: Point, event: mouse::Event) {
-        let modifiers = self.mouse_modifiers;
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
         let Some(host) = view.browser.host() else {
             return;
         };
-
-        let me = MouseEvent {
-            x: point.x as c_int,
-            y: point.y as c_int,
-            modifiers,
-        };
+        view.cursor_position = point;
 
         match event {
             mouse::Event::ButtonPressed(button) => {
-                if let Some(cef_btn) = iced_button_to_cef(button) {
-                    host.send_mouse_click_event(Some(&me), cef_btn, 0, 1);
+                if let Some((button, flag)) = iced_button_to_cef(button) {
+                    view.buttons |= flag;
+                    host.set_focus(1);
+                    host.send_mouse_click_event(
+                        Some(&view.mouse_event(self.modifiers)),
+                        button,
+                        0,
+                        1,
+                    );
                 }
             }
             mouse::Event::ButtonReleased(button) => {
-                if let Some(cef_btn) = iced_button_to_cef(button) {
-                    host.send_mouse_click_event(Some(&me), cef_btn, 1, 1);
+                if let Some((button, flag)) = iced_button_to_cef(button) {
+                    view.buttons &= !flag;
+                    host.send_mouse_click_event(
+                        Some(&view.mouse_event(self.modifiers)),
+                        button,
+                        1,
+                        1,
+                    );
                 }
             }
             mouse::Event::CursorMoved { .. } => {
-                host.send_mouse_move_event(Some(&me), 0);
+                host.send_mouse_move_event(Some(&view.mouse_event(self.modifiers)), 0);
             }
             mouse::Event::WheelScrolled { delta } => {
                 drop(host);
                 self.scroll(id, delta);
             }
             mouse::Event::CursorLeft => {
-                host.send_mouse_move_event(Some(&me), 1);
+                host.send_mouse_move_event(Some(&view.mouse_event(self.modifiers)), 1);
             }
             _ => {}
         }
     }
 
     fn scroll(&mut self, id: ViewId, delta: mouse::ScrollDelta) {
-        let modifiers = self.mouse_modifiers;
-        let Some(view) = self.views.get_mut(id) else {
+        let Some(view) = self.views.get(id) else {
             return;
         };
         let Some(host) = view.browser.host() else {
             return;
-        };
-
-        let me = MouseEvent {
-            x: 0,
-            y: 0,
-            modifiers,
         };
 
         let (dx, dy) = match delta {
@@ -659,7 +775,7 @@ impl Engine for Cef {
             mouse::ScrollDelta::Pixels { x, y } => (x as c_int, y as c_int),
         };
 
-        host.send_mouse_wheel_event(Some(&me), dx, dy);
+        host.send_mouse_wheel_event(Some(&view.mouse_event(self.modifiers)), dx, dy);
     }
 
     fn goto(&mut self, id: ViewId, page_type: PageType) {
@@ -672,7 +788,6 @@ impl Engine for Cef {
 
         match page_type {
             PageType::Url(url) => {
-                view.url = url.clone();
                 let cef_url = CefString::from(url.as_str());
                 frame.load_url(Some(&cef_url));
             }
@@ -706,22 +821,9 @@ impl Engine for Cef {
     }
 
     fn get_url(&self, id: ViewId) -> String {
-        let Some(view) = self.views.get(id) else {
-            return "about:blank".to_string();
-        };
-        if let Some(frame) = view.browser.main_frame() {
-            let url_userfree = frame.url();
-            let url_cef: CefString = CefString::from(&url_userfree);
-            let s = url_cef.to_string();
-            if !s.is_empty() {
-                return s;
-            }
-        }
-        if view.url.is_empty() {
-            "about:blank".to_string()
-        } else {
-            view.url.clone()
-        }
+        self.views
+            .get(id)
+            .map_or_else(|| "about:blank".to_string(), |view| view.url.clone())
     }
 
     fn get_title(&self, id: ViewId) -> String {
@@ -744,122 +846,347 @@ impl Engine for Cef {
     }
 }
 
-fn iced_modifiers_to_cef(event: &keyboard::Event) -> u32 {
-    let mods = match event {
-        keyboard::Event::KeyPressed { modifiers, .. } => *modifiers,
-        keyboard::Event::KeyReleased { modifiers, .. } => *modifiers,
-        _ => return 0,
-    };
-    let mut flags: u32 = 0;
-    if mods.shift() {
-        flags |= 2;
-    }
-    if mods.control() {
-        flags |= 4;
-    }
-    if mods.alt() {
-        flags |= 8;
-    }
-    flags
+// Values of `cef_event_flags_t`.
+const SHIFT_DOWN: u32 = 1 << 1;
+const CONTROL_DOWN: u32 = 1 << 2;
+const ALT_DOWN: u32 = 1 << 3;
+const LEFT_MOUSE_BUTTON: u32 = 1 << 4;
+const MIDDLE_MOUSE_BUTTON: u32 = 1 << 5;
+const RIGHT_MOUSE_BUTTON: u32 = 1 << 6;
+const COMMAND_DOWN: u32 = 1 << 7;
+const IS_KEY_PAD: u32 = 1 << 9;
+const ALTGR_DOWN: u32 = 1 << 12;
+const IS_REPEAT: u32 = 1 << 13;
+
+fn modifier_flags(modifiers: keyboard::Modifiers) -> u32 {
+    [
+        (modifiers.shift(), SHIFT_DOWN),
+        (modifiers.control(), CONTROL_DOWN),
+        (modifiers.alt(), ALT_DOWN),
+        (modifiers.logo(), COMMAND_DOWN),
+    ]
+    .into_iter()
+    .filter(|(held, _)| *held)
+    .fold(0, |flags, (_, flag)| flags | flag)
 }
 
-fn iced_button_to_cef(button: mouse::Button) -> Option<MouseButtonType> {
+fn iced_button_to_cef(button: mouse::Button) -> Option<(MouseButtonType, u32)> {
     match button {
-        mouse::Button::Left => Some(MouseButtonType::LEFT),
-        mouse::Button::Middle => Some(MouseButtonType::MIDDLE),
-        mouse::Button::Right => Some(MouseButtonType::RIGHT),
+        mouse::Button::Left => Some((MouseButtonType::LEFT, LEFT_MOUSE_BUTTON)),
+        mouse::Button::Middle => Some((MouseButtonType::MIDDLE, MIDDLE_MOUSE_BUTTON)),
+        mouse::Button::Right => Some((MouseButtonType::RIGHT, RIGHT_MOUSE_BUTTON)),
         _ => None,
     }
 }
 
-fn iced_keyboard_to_cef(event: keyboard::Event) -> Option<KeyEvent> {
-    let (key_type, key, modifiers) = match event {
-        keyboard::Event::KeyPressed {
-            key: iced_key,
-            modifiers: mods,
-            ..
-        } => (KeyEventType::RAWKEYDOWN, iced_key, mods),
-        keyboard::Event::KeyReleased {
-            key: iced_key,
-            modifiers: mods,
-            ..
-        } => (KeyEventType::KEYUP, iced_key, mods),
-        _ => return None,
+/// The key itself, followed by one event per UTF-16 unit of the text it types.
+fn key_events(event: &keyboard::Event) -> Vec<KeyEvent> {
+    let (keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        location,
+        modifiers,
+        ..
+    }
+    | keyboard::Event::KeyReleased {
+        key,
+        modified_key,
+        physical_key,
+        location,
+        modifiers,
+    }) = event
+    else {
+        return Vec::new();
     };
-
-    let (windows_key_code, character) = iced_key_to_cef(&key)?;
-
-    // Event flag constants: SHIFT=2, CONTROL=4, ALT=8
-    let mut cef_modifiers: u32 = 0;
-    if modifiers.shift() {
-        cef_modifiers |= 2;
+    // On the keypad, `key` is End for a 1, also with Num Lock on.
+    let key = match location {
+        keyboard::Location::Numpad => modified_key,
+        _ => key,
+    };
+    let (type_, text, repeat) = match event {
+        keyboard::Event::KeyPressed { text, repeat, .. } => (
+            KeyEventType::RAWKEYDOWN,
+            typed_text(key, text.as_deref(), *modifiers),
+            *repeat,
+        ),
+        _ => (KeyEventType::KEYUP, "", false),
+    };
+    let key_code = windows_key_code(key, *physical_key);
+    if key_code.is_none() && text.is_empty() {
+        return Vec::new();
     }
-    if modifiers.control() {
-        cef_modifiers |= 4;
-    }
-    if modifiers.alt() {
-        cef_modifiers |= 8;
-    }
 
-    Some(KeyEvent {
+    let mut flags = modifier_flags(*modifiers);
+    if !text.is_empty() && modifiers.control() {
+        flags = flags & !(CONTROL_DOWN | ALT_DOWN) | ALTGR_DOWN;
+    }
+    if *location == keyboard::Location::Numpad {
+        flags |= IS_KEY_PAD;
+    }
+    if repeat {
+        flags |= IS_REPEAT;
+    }
+    let event = |type_, character| KeyEvent {
         size: std::mem::size_of::<KeyEvent>(),
-        type_: key_type,
-        modifiers: cef_modifiers,
-        windows_key_code: windows_key_code as c_int,
+        type_,
+        modifiers: flags,
+        windows_key_code: key_code.unwrap_or(0),
         native_key_code: 0,
         is_system_key: 0,
         character,
         unmodified_character: character,
         focus_on_editable_field: 0,
-    })
+    };
+    let first = text.encode_utf16().next().unwrap_or(0);
+    std::iter::once(event(type_, first))
+        .chain(
+            text.encode_utf16()
+                .map(|unit| event(KeyEventType::CHAR, unit)),
+        )
+        .collect()
 }
 
-fn iced_key_to_cef(key: &keyboard::Key) -> Option<(i32, u16)> {
-    use keyboard::key::Named;
+/// Empty for shortcuts and for control characters other than Enter.
+fn typed_text<'a>(
+    key: &keyboard::Key,
+    text: Option<&'a str>,
+    modifiers: keyboard::Modifiers,
+) -> &'a str {
+    // Windows reports AltGr as Ctrl+Alt. It types something else than the key alone.
+    let alt_gr =
+        modifiers.alt() && matches!(key, keyboard::Key::Character(c) if Some(c.as_str()) != text);
+    if (modifiers.control() || modifiers.logo()) && !alt_gr {
+        return "";
+    }
+    match text {
+        _ if *key == keyboard::Key::Named(Named::Enter) => "\r",
+        Some(text) if !text.contains(char::is_control) => text,
+        _ => "",
+    }
+}
 
-    match key {
-        keyboard::Key::Character(s) => {
-            let ch = s.chars().next()?;
-            let vk = if ch.is_ascii_alphabetic() {
-                ch.to_ascii_uppercase() as i32
-            } else {
-                ch as i32
-            };
-            Some((vk, ch as u16))
+/// `None` for keys that aren't passed on unless they type something.
+fn windows_key_code(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> Option<c_int> {
+    let code = match key {
+        // The other characters have no code of their own: `.` would be Delete.
+        keyboard::Key::Character(_) => key
+            .to_latin(physical_key)
+            .filter(char::is_ascii_alphanumeric)
+            .map_or(0, |c| c.to_ascii_uppercase() as c_int),
+        keyboard::Key::Named(named) => match named {
+            Named::Enter => 0x0D,
+            Named::Tab => 0x09,
+            Named::Space => 0x20,
+            Named::Backspace => 0x08,
+            Named::Delete => 0x2E,
+            Named::Escape => 0x1B,
+            Named::Insert => 0x2D,
+            Named::Home => 0x24,
+            Named::End => 0x23,
+            Named::PageUp => 0x21,
+            Named::PageDown => 0x22,
+            Named::ArrowUp => 0x26,
+            Named::ArrowDown => 0x28,
+            Named::ArrowLeft => 0x25,
+            Named::ArrowRight => 0x27,
+            Named::F1 => 0x70,
+            Named::F2 => 0x71,
+            Named::F3 => 0x72,
+            Named::F4 => 0x73,
+            Named::F5 => 0x74,
+            Named::F6 => 0x75,
+            Named::F7 => 0x76,
+            Named::F8 => 0x77,
+            Named::F9 => 0x78,
+            Named::F10 => 0x79,
+            Named::F11 => 0x7A,
+            Named::F12 => 0x7B,
+            _ => return None,
+        },
+        keyboard::Key::Unidentified => return None,
+    };
+    Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::key::{Code, NativeCode, Physical};
+    use iced::keyboard::Modifiers;
+
+    fn character(c: &str) -> keyboard::Key {
+        keyboard::Key::Character(c.into())
+    }
+
+    fn press(key: keyboard::Key, text: &str, modifiers: Modifiers) -> Vec<(u32, i32, u16)> {
+        press_at(
+            key,
+            Physical::Unidentified(NativeCode::Unidentified),
+            text,
+            modifiers,
+        )
+    }
+
+    /// Type, key code and character of each event.
+    fn press_at(
+        key: keyboard::Key,
+        physical_key: Physical,
+        text: &str,
+        modifiers: Modifiers,
+    ) -> Vec<(u32, i32, u16)> {
+        key_events(&keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: Some(text.into()),
+            repeat: false,
+        })
+        .iter()
+        .map(|event| {
+            (
+                event.type_.get_raw(),
+                event.windows_key_code,
+                event.character,
+            )
+        })
+        .collect()
+    }
+
+    const DOWN: u32 = 0;
+    const CHAR: u32 = 3;
+
+    #[test]
+    fn typed_characters() {
+        let none = Modifiers::empty();
+        for (key, text, modifiers, code) in [
+            ("a", "a", none, 0x41),
+            ("a", "A", Modifiers::SHIFT, 0x41),
+            ("2", "@", Modifiers::SHIFT, 0x32),
+            (".", ".", none, 0),
+            ("'", "'", none, 0),
+            // AltGr on a German layout, as Windows and as X11 report it.
+            ("q", "@", Modifiers::CTRL | Modifiers::ALT, 0x51),
+            ("q", "@", none, 0x51),
+        ] {
+            let unit = text.encode_utf16().next().unwrap();
+            assert_eq!(
+                press(character(key), text, modifiers),
+                [(DOWN, code, unit), (CHAR, code, unit)],
+                "{key} {text}"
+            );
         }
-        keyboard::Key::Named(named) => {
-            let (vk, ch) = match named {
-                Named::Enter => (0x0D, 0x0D),
-                Named::Tab => (0x09, 0x09),
-                Named::Space => (0x20, 0x20),
-                Named::Backspace => (0x08, 0x08),
-                Named::Delete => (0x2E, 0),
-                Named::Escape => (0x1B, 0x1B),
-                Named::Insert => (0x2D, 0),
-                Named::Home => (0x24, 0),
-                Named::End => (0x23, 0),
-                Named::PageUp => (0x21, 0),
-                Named::PageDown => (0x22, 0),
-                Named::ArrowUp => (0x26, 0),
-                Named::ArrowDown => (0x28, 0),
-                Named::ArrowLeft => (0x25, 0),
-                Named::ArrowRight => (0x27, 0),
-                Named::F1 => (0x70, 0),
-                Named::F2 => (0x71, 0),
-                Named::F3 => (0x72, 0),
-                Named::F4 => (0x73, 0),
-                Named::F5 => (0x74, 0),
-                Named::F6 => (0x75, 0),
-                Named::F7 => (0x76, 0),
-                Named::F8 => (0x77, 0),
-                Named::F9 => (0x78, 0),
-                Named::F10 => (0x79, 0),
-                Named::F11 => (0x7A, 0),
-                Named::F12 => (0x7B, 0),
-                _ => return None,
-            };
-            Some((vk, ch))
+    }
+
+    #[test]
+    fn one_event_per_utf16_unit() {
+        let units = |text| {
+            let events = press(character("x"), text, Modifiers::empty());
+            events[1..].iter().map(|event| event.2).collect::<Vec<_>>()
+        };
+        assert_eq!(units("\u{1F600}"), [0xD83D, 0xDE00]);
+        assert_eq!(units("\u{b4}x"), [0xB4, 0x78]);
+    }
+
+    #[test]
+    fn dead_keys() {
+        let space = keyboard::Key::Named(Named::Space);
+        assert_eq!(
+            press(space, "'", Modifiers::empty()),
+            [(DOWN, 0x20, 0x27), (CHAR, 0x20, 0x27)]
+        );
+        let dead = keyboard::Key::Unidentified;
+        assert_eq!(press(dead.clone(), "", Modifiers::empty()), []);
+        assert_eq!(
+            press(dead, "^", Modifiers::empty()),
+            [(DOWN, 0, 0x5E), (CHAR, 0, 0x5E)]
+        );
+    }
+
+    #[test]
+    fn only_enter_types_a_control_character() {
+        let named = |named, text| press(keyboard::Key::Named(named), text, Modifiers::empty());
+        assert_eq!(
+            named(Named::Enter, "\r"),
+            [(DOWN, 0x0D, 0x0D), (CHAR, 0x0D, 0x0D)]
+        );
+        assert_eq!(named(Named::Backspace, "\u{8}"), [(DOWN, 0x08, 0)]);
+        assert_eq!(named(Named::Tab, "\t"), [(DOWN, 0x09, 0)]);
+        assert_eq!(named(Named::Escape, "\u{1b}"), [(DOWN, 0x1B, 0)]);
+        assert_eq!(named(Named::Shift, ""), []);
+    }
+
+    #[test]
+    fn shortcuts_type_nothing() {
+        for (key, code) in [("c", Code::KeyC), ("\u{441}", Code::KeyC)] {
+            for text in ["\u{3}", key] {
+                assert_eq!(
+                    press_at(character(key), Physical::Code(code), text, Modifiers::CTRL),
+                    [(DOWN, 0x43, 0)]
+                );
+            }
         }
-        _ => None,
+        assert_eq!(
+            press(character("c"), "c", Modifiers::LOGO),
+            [(DOWN, 0x43, 0)]
+        );
+        let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+        assert_eq!(press(character("1"), "1", ctrl_alt), [(DOWN, 0x31, 0)]);
+    }
+
+    #[test]
+    fn flags() {
+        assert_eq!(modifier_flags(Modifiers::empty()), 0);
+        assert_eq!(modifier_flags(Modifiers::all()), 2 | 4 | 8 | 128);
+
+        let keypad = |modified_key, text: Option<&str>| {
+            key_events(&keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(Named::End),
+                modified_key,
+                physical_key: Physical::Code(Code::Numpad1),
+                location: keyboard::Location::Numpad,
+                modifiers: Modifiers::SHIFT,
+                text: text.map(Into::into),
+                repeat: true,
+            })
+        };
+        let codes = |events: &[KeyEvent]| -> Vec<_> {
+            events
+                .iter()
+                .map(|e| (e.windows_key_code, e.character))
+                .collect()
+        };
+        let digit = keypad(character("1"), Some("1"));
+        assert_eq!(codes(&digit), [(0x31, 0x31), (0x31, 0x31)]);
+        assert!(digit.iter().all(|event| event.modifiers == 2 | 512 | 8192));
+        let end = keypad(keyboard::Key::Named(Named::End), None);
+        assert_eq!(codes(&end), [(0x23, 0)]);
+    }
+
+    #[test]
+    fn root_cache_is_new_and_private() {
+        let (a, b) = (create_root_cache().unwrap(), create_root_cache().unwrap());
+        assert_ne!(a, b);
+        assert!(a.is_absolute());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::remove_dir(a).unwrap();
+        std::fs::remove_dir(b).unwrap();
+    }
+
+    #[test]
+    fn urls() {
+        assert_eq!(
+            reported_url("data:text/html;charset=utf-8,a".into()),
+            "about:blank"
+        );
+        let url = "https://example.com/?data:#a";
+        assert_eq!(reported_url(url.into()), url);
     }
 }
