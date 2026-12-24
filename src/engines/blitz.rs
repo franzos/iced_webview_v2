@@ -1,6 +1,7 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
@@ -11,8 +12,8 @@ use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager};
 use crate::ImageInfo;
 
 use anyrender_vello::VelloScenePainter;
-use blitz_dom::{Document, DocumentConfig};
-use blitz_html::HtmlDocument;
+use blitz_dom::{BaseDocument, Document, DocumentConfig, DocumentMutator, NodeId};
+use blitz_html::DocumentHtmlParser;
 use blitz_paint::paint_scene;
 use blitz_traits::events::{
     BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
@@ -24,7 +25,21 @@ use blitz_traits::net::{Method, NetProvider};
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
 use blitz_traits::time::Timestamp;
 use cursor_icon::CursorIcon;
+use html5ever::tendril::TendrilSink;
+use html5ever::tree_builder::{Tracer, TreeBuilderOpts};
+use html5ever::ParseOpts;
 use keyboard_types::{Code, Key, Location, Modifiers};
+
+/// Styling, layout and painting recurse. Grids need the most stack, 4.5 KB per level.
+const MAX_DEPTH: usize = 256;
+
+const PARSE_TIME: Duration = Duration::from_secs(2);
+
+/// Small enough that one chunk of nested tags doesn't overflow the stack while it is parsed.
+const PARSE_CHUNK: usize = 4 * 1024;
+
+const TOO_DEEP: &str = "<title>Failed to load</title><h1>Failed to load</h1>\
+                        <p>This page is nested too deeply to display.</p>";
 
 /// The time on the clock all documents share. Without it, any two clicks on the same spot
 /// would count as a double click.
@@ -62,7 +77,7 @@ impl ShellProvider for WebviewShell {
 }
 
 struct BlitzView {
-    document: Option<HtmlDocument>,
+    document: Option<BaseDocument>,
     /// The source of the document, for `refresh`.
     html: String,
     net: Arc<Provider>,
@@ -157,7 +172,7 @@ fn physical_size(size: Size<u32>, scale: f32) -> (u32, u32) {
 
 /// A mouse event at a point relative to the view.
 fn pointer_event(
-    doc: &HtmlDocument,
+    doc: &BaseDocument,
     point: Point,
     button: MouseEventButton,
     buttons: MouseEventButtons,
@@ -183,8 +198,68 @@ fn pointer_event(
     }
 }
 
+/// Counts the open and the formatting elements of the parser. A page has at most as many of
+/// each as it is deep.
+#[derive(Default)]
+struct OpenElements(Cell<usize>);
+
+impl Tracer for OpenElements {
+    type Handle = NodeId;
+
+    fn trace_handle(&self, _: &NodeId) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// Parse a page until it ends, the time is up, or it is certainly too deep. Always as HTML, like
+/// a browser does with `text/html`, while blitz-html parses mails with an XHTML doctype as XML.
+fn parse(mutator: &mut DocumentMutator, mut html: &str, time: Duration) {
+    // The options of blitz-html.
+    let options = ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            drop_doctype: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut parser = html5ever::parse_document(DocumentHtmlParser::new(mutator), options);
+    loop {
+        let (chunk, rest) = html.split_at(html.floor_char_boundary(PARSE_CHUNK));
+        parser.process(chunk.into());
+        html = rest;
+        let open = OpenElements::default();
+        parser.tokenizer.sink.trace_handles(&open);
+        if html.is_empty() || open.0.get() > 3 * MAX_DEPTH {
+            break;
+        }
+        if start.elapsed() > time {
+            log::warn!("blitz: page cut off, {} bytes left to parse", html.len());
+            break;
+        }
+    }
+    parser.finish();
+}
+
+fn is_too_deep(doc: &BaseDocument) -> bool {
+    let mut stack = vec![(doc.root_node(), 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return true;
+        }
+        let children = node.children.iter().filter_map(|id| doc.get_node(*id));
+        stack.extend(
+            children
+                .filter(|child| child.is_element())
+                .map(|child| (child, depth + 1)),
+        );
+    }
+    false
+}
+
 /// Parse the HTML of a view into a document.
-fn create_document(view: &BlitzView, color_scheme: ColorScheme) -> HtmlDocument {
+fn create_document(view: &BlitzView, color_scheme: ColorScheme) -> BaseDocument {
     let (phys_w, phys_h) = physical_size(view.size, view.scale);
 
     let config = DocumentConfig {
@@ -200,7 +275,9 @@ fn create_document(view: &BlitzView, color_scheme: ColorScheme) -> HtmlDocument 
         ..Default::default()
     };
 
-    HtmlDocument::from_html(&view.html, config)
+    let mut doc = BaseDocument::new(config);
+    parse(&mut doc.mutate(), &view.html, PARSE_TIME);
+    doc
 }
 
 /// Show a page, and end the requests of the one before.
@@ -210,6 +287,12 @@ fn load_html(view: &mut BlitzView, html: String, remote: bool, color_scheme: Col
     view.fragment = None;
     view.html = html;
     let doc = create_document(view, color_scheme);
+    if is_too_deep(&doc) {
+        let html = std::mem::take(&mut view.html);
+        load_html(view, TOO_DEEP.to_string(), remote, color_scheme);
+        view.html = html;
+        return;
+    }
     view.title = document_title(&doc);
     view.document = Some(doc);
     view.needs_render = true;
@@ -258,7 +341,7 @@ fn render_view(view: &mut BlitzView) {
 
 /// Extract the `<title>` text. Blitz has no JavaScript, so the title is
 /// fixed once the document is parsed.
-fn document_title(doc: &HtmlDocument) -> String {
+fn document_title(doc: &BaseDocument) -> String {
     doc.find_title_node()
         .map(|node| node.text_content().trim().to_string())
         .unwrap_or_default()
@@ -886,6 +969,82 @@ mod tests {
             let dirty = engine.views.get(id).unwrap().needs_render;
             assert_eq!(dirty, animating, "{duration}");
         }
+    }
+
+    #[test]
+    fn page_parses_as_in_blitz_html() {
+        let long = "<p title='ä'>über 😀 <b>x<i>y</b>z</i>\r\n".repeat(1000);
+        for html in [
+            "",
+            "\u{feff}<!DOCTYPE html><noscript><p>x</p></noscript><table><p>y<tr><td>z<br/>",
+            &long,
+        ] {
+            let (engine, id) = page(html);
+            let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+            let expected = blitz_html::HtmlDocument::from_html(html, DocumentConfig::default());
+            let source = |doc: &BaseDocument| doc.try_root_element().map(|root| root.outer_html());
+            assert_eq!(source(doc), source(&expected));
+        }
+    }
+
+    #[test]
+    fn mail_with_an_xhtml_doctype_is_html() {
+        let body =
+            "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>a&nbsp;b<br>c<p>d</body></html>";
+        let doctype = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN'>";
+        for html in [
+            format!("{doctype}{body}"),
+            format!("<?xml version='1.0'?>{body}"),
+        ] {
+            let (engine, id) = page(&html);
+            let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+            let paragraphs = doc.query_selector_all("body > p").unwrap();
+            let text = |id| doc.get_node(id).unwrap().text_content();
+            let texts: Vec<_> = paragraphs.into_iter().map(text).collect();
+            assert_eq!(texts, ["a\u{a0}bc", "d"]);
+        }
+    }
+
+    #[test]
+    fn parsing_stops_when_the_time_is_up() {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let html = "<p>x</p>".repeat(PARSE_CHUNK);
+        parse(&mut doc.mutate(), &html, Duration::ZERO);
+        let paragraphs = doc.query_selector_all("p").unwrap().len();
+        assert_eq!(paragraphs, PARSE_CHUNK / "<p>x</p>".len());
+    }
+
+    #[test]
+    fn too_deep_page_shows_a_notice() {
+        let too_deep = |engine: &Blitz, id| engine.get_title(id) == "Failed to load";
+        // `html` and `body` count too.
+        let deep = |depth| "<div>".repeat(depth - 2) + "x";
+        let (mut engine, id) = page(&deep(MAX_DEPTH));
+        assert!(!too_deep(&engine, id));
+        let html = deep(MAX_DEPTH + 1);
+        engine.goto(id, PageType::Html(html.clone()));
+        assert!(too_deep(&engine, id));
+        engine.refresh(id);
+        engine.request_render(id);
+        assert!(too_deep(&engine, id) && paints_text(&engine, id));
+        assert_eq!(engine.views.get(id).unwrap().html, html);
+        engine.goto(id, PageType::Html("<title>t</title>".into()));
+        assert_eq!(engine.get_title(id), "t");
+    }
+
+    #[test]
+    fn too_deep_page_ends_its_requests() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (gate, server) = Gate::serve();
+        let images: String = (0..100)
+            .map(|i| format!("<img src='{server}{i}'>"))
+            .collect();
+        page(&(images + &"<div>".repeat(4000)));
+        gate.release();
+        // Time for the queued ones to arrive.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(gate.requests() <= 8, "{}", gate.requests());
     }
 
     use crate::fetch::tests::{send, serve, stay_silent};

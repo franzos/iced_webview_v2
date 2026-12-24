@@ -28,6 +28,7 @@ blitz = [
     "dep:blitz-html",
     "dep:blitz-paint",
     "dep:blitz-traits",
+    "dep:html5ever",
     "dep:anyrender_vello",
     "dep:vello",
     "dep:cursor-icon",
@@ -57,6 +58,8 @@ blitz-dom = { version = "=0.3.0-beta.7", optional = true }
 blitz-html = { version = "=0.3.0-beta.7", optional = true }
 blitz-paint = { version = "=0.3.0-beta.7", optional = true }
 blitz-traits = { version = "=0.3.0-beta.7", optional = true }
+# Has to be the version blitz-html uses.
+html5ever = { version = "0.40.1", optional = true }
 anyrender_vello = { version = "0.17", optional = true }
 vello = { version = "0.12", default-features = false, features = ["wgpu"], optional = true }
 cursor-icon = { version = "1", optional = true }

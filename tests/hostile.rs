@@ -185,7 +185,70 @@ const CASES: &[Case] = &[
             });
         },
     },
+    // In everything whose layout recurses in its own way.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest at the limit",
+        fixed: true,
+        run: || {
+            let divs = "<div>".repeat(BLITZ_DEPTH - 2);
+            for style in ["", "display:inline-block", "display:flex", "display:grid"] {
+                let style = format!("<style>body{{margin:0}} div{{{style}}}</style>");
+                assert_usable(&format!("{style}{divs}deep text"));
+            }
+            // With the `tbody` that the parser adds.
+            let tables =
+                "<table cellspacing=0 cellpadding=0><tr><td>".repeat((BLITZ_DEPTH - 2) / 4);
+            assert_usable(&format!("<body style='margin:0'>{tables}deep text"));
+        },
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest 4000",
+        fixed: true,
+        run: || assert_too_deep(&"<div>".repeat(4000)),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest 100000",
+        fixed: true,
+        run: || assert_too_deep(&"<div>".repeat(100_000)),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest 2 MB",
+        fixed: true,
+        run: || assert_too_deep(&"<div>".repeat(400_000)),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest xhtml",
+        fixed: true,
+        run: || {
+            let doctype = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN'>";
+            let divs = "<div>".repeat(200_000);
+            assert_too_deep(&format!("{doctype}{divs}"));
+            // Text for the HTML parser, elements for an XML one.
+            let html = format!("{doctype}<title>{divs}</title><p>x");
+            assert_paints(&html);
+        },
+    },
+    // The end tag of a formatting element makes the parser move everything inside.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest in b",
+        fixed: true,
+        run: || {
+            for depth in [700, 1000, 10_000, 20_000] {
+                assert_too_deep(&format!("<b>{}x</b>", "<div>".repeat(depth)));
+            }
+        },
+    },
 ];
+
+/// The deepest page Blitz shows, with `html` and `body`.
+#[cfg(feature = "blitz")]
+const BLITZ_DEPTH: usize = 256;
 
 /// Renders a page that gets the URL of a pipe, which is empty afterwards if anything read it.
 #[cfg(all(feature = "blitz", target_os = "linux"))]
@@ -230,6 +293,41 @@ fn assert_paints(html: &str) {
             .is_empty(),
         "no text painted"
     );
+}
+
+/// Paints, resizes, selects and drops a page whose text is on the first line.
+#[cfg(feature = "blitz")]
+fn assert_usable(html: &str) {
+    use iced::mouse::{Button, Event};
+    use iced::Point;
+
+    assert_paints(html);
+    let (mut engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    assert_eq!(engine.get_title(id), "");
+    engine.resize(Size::new(800, 600));
+    engine.render();
+    let moved = Event::CursorMoved {
+        position: Point::ORIGIN,
+    };
+    engine.handle_mouse_event(id, Point::new(0.0, 10.0), moved);
+    engine.handle_mouse_event(
+        id,
+        Point::new(0.0, 10.0),
+        Event::ButtonPressed(Button::Left),
+    );
+    engine.handle_mouse_event(id, Point::new(30.0, 10.0), moved);
+    engine.render();
+    let selected = engine.get_selected_text(id);
+    assert!(
+        selected.is_some_and(|text| "deep text".starts_with(&text)),
+        "{html}"
+    );
+}
+
+#[cfg(feature = "blitz")]
+fn assert_too_deep(html: &str) {
+    let (engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    assert_eq!(engine.get_title(id), "Failed to load");
 }
 
 #[cfg(feature = "litehtml")]
