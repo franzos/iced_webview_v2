@@ -3565,7 +3565,6 @@ dependencies = [
 name = "iced_webview_v2"
 version = "0.1.13"
 dependencies = [
- "anyrender",
  "anyrender_vello",
  "blitz-dom",
  "blitz-html",
@@ -3581,7 +3580,6 @@ dependencies = [
  "keyboard-types 0.8.3",
  "litehtml",
  "log",
- "peniko",
  "reqwest",
  "rustls",
  "servo",
