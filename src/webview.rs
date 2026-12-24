@@ -9,7 +9,10 @@ pub mod basic;
 /// Logic shared verbatim between the basic and advanced webviews.
 pub(crate) mod common;
 
-/// Shader-based rendering widget for engines that manage their own scrolling
+/// The widget both of them show a view with.
+pub(crate) mod widget;
+
+/// Shader pipeline for engines that manage their own scrolling
 /// (e.g. servo, cef, blitz). Uses direct GPU texture updates to avoid Handle
 /// cache churn.
 #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]

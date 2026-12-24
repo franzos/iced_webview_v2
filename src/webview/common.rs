@@ -3,11 +3,11 @@
 //! by passing variant constructors as `make_action`.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iced::{Size, Task};
+use iced::{keyboard, Size, Task};
 use url::Url;
 
 use crate::engines::Engine;
@@ -139,6 +139,24 @@ where
     } else {
         Task::none()
     }
+}
+
+/// The scale the widget observed, which includes the app's own scale factor, or `fallback`
+/// before it was drawn.
+pub(crate) fn detected_scale(observer: &AtomicU32, fallback: f32) -> f32 {
+    match observer.load(Ordering::Relaxed) {
+        0 => fallback,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// Whether this is Ctrl+C, or Cmd+C on macOS. A key that is held down counts once.
+pub(crate) fn is_copy(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat: false, .. }
+            if modifiers.command() && key.to_latin(*physical_key) == Some('c')
+    )
 }
 
 /// Take the link clicked in a view. Scrolls to it if it's on the same page, otherwise

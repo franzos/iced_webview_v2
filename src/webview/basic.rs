@@ -1,22 +1,15 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
-use iced::advanced::image as core_image;
-use iced::advanced::{
-    self, layout,
-    renderer::{self},
-    widget::Tree,
-    Layout, Shell, Widget,
-};
 use iced::keyboard;
-use iced::mouse::{self, Interaction};
+use iced::mouse;
 use iced::{Element, Point, Size, Task};
-use iced::{Event, Length, Rectangle};
 use url::Url;
 
 use crate::webview::common;
-use crate::{engines, ImageInfo, PageType, ViewId};
+use crate::webview::widget::{self, ViewEvent};
+use crate::{engines, PageType, ViewId};
 
 #[allow(missing_docs)]
 #[derive(Debug, Clone, PartialEq)]
@@ -92,9 +85,8 @@ where
     on_copy: Option<Box<dyn Fn(String) -> Message>>,
     action_mapper: Option<common::Mapper<Action, Message>>,
     pub(super) loads: common::Loads,
-    /// Window scale factor observed by the shader path (f32 bits; `0` = unset).
-    /// Read back in the `Update` handler to auto-correct HiDPI rendering.
-    scale_observer: Arc<AtomicU32>,
+    /// Window scale factor observed by the widget (f32 bits; `0` = unset).
+    pub(super) scale_observer: Arc<AtomicU32>,
 }
 
 impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView<Engine, Message> {
@@ -160,6 +152,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         }
         self.scale_factor = scale;
         self.engine.set_scale_factor(scale);
+        if let Some(view_id) = self.get_current_view_id() {
+            self.engine.request_render(view_id);
+        }
     }
 
     /// Turn loading of remote images, stylesheets and other resources on or off, for all views.
@@ -275,6 +270,14 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             if let Some(on_title_change) = &self.on_title_change {
                 tasks.push(Task::done(on_title_change(self.title.clone())));
             }
+        }
+    }
+
+    /// Hand the selected text of a view to the app.
+    fn copy_selection(&self, view_id: ViewId) -> Task<Message> {
+        match (&self.on_copy, self.engine.get_selected_text(view_id)) {
+            (Some(on_copy), Some(text)) => Task::done(on_copy(text)),
+            _ => Task::none(),
         }
     }
 
@@ -416,7 +419,11 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             }
             Action::SendKeyboardEvent(event) => {
                 if let Some(view_id) = self.get_current_view_id() {
+                    let copy = common::is_copy(&event);
                     self.engine.handle_keyboard_event(view_id, event);
+                    if copy {
+                        tasks.push(self.copy_selection(view_id));
+                    }
                     tasks.push(self.follow_link(view_id));
                 }
             }
@@ -434,11 +441,6 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             }
             Action::Update => {
                 self.engine.update();
-
-                let observed = self.scale_observer.load(Ordering::Relaxed);
-                if observed != 0 {
-                    self.set_scale_factor(f32::from_bits(observed));
-                }
 
                 if let Some(view_id) = self.get_current_view_id() {
                     self.engine.request_render(view_id);
@@ -458,14 +460,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 }
             }
             Action::CopySelection => {
-                if let Some(view_id) = self.get_current_view_id() {
-                    if let Some(text) = self.engine.get_selected_text(view_id) {
-                        if let Some(on_copy) = &self.on_copy {
-                            tasks.push(Task::done((on_copy)(text)));
-                        }
-                    }
-                }
-                return Task::batch(tasks);
+                return self
+                    .get_current_view_id()
+                    .map_or_else(Task::none, |view_id| self.copy_selection(view_id));
             }
             Action::FetchComplete(view_id, url, result, epoch) => {
                 if !common::commit(
@@ -494,7 +491,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 return Task::batch(tasks);
             }
             Action::SetScaleFactor(f) => {
-                self.set_scale_factor(f);
+                self.set_scale_factor(common::detected_scale(&self.scale_observer, f));
             }
         };
 
@@ -511,53 +508,19 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Some(id) => id,
             None => return iced::widget::Column::new().into(),
         };
-        let content_height = self.engine.get_content_height(id);
-
-        if content_height > 0.0 {
-            // litehtml renders a full-document buffer: draw it with the image
-            // Handle widget and scroll by y-offset. (blitz/servo report height 0
-            // and take the shader path below.)
-            WebViewWidget::new(
-                self.view_size,
-                self.engine.get_view(id),
-                self.engine.get_cursor(id),
-                self.engine.get_selection_rects(id),
-                self.engine.get_scroll_y(id),
-                content_height,
-            )
-            .into()
-        } else {
-            // Engines that manage their own scrolling and produce a viewport-
-            // sized frame each tick (servo, blitz, cef): use the shader widget
-            // for direct GPU texture updates, avoiding Handle cache churn.
-            #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-            {
-                use crate::webview::shader_widget::WebViewShaderProgram;
-                let program = WebViewShaderProgram::new(
-                    self.engine.get_view(id),
-                    self.engine.get_cursor(id),
-                    self.scale_observer.clone(),
-                );
-                #[cfg(feature = "blitz")]
-                let program = program.with_gpu_frame(self.engine.gpu_frame(id));
-                iced::widget::Shader::new(program)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            }
-            #[cfg(not(any(feature = "servo", feature = "cef", feature = "blitz")))]
-            {
-                WebViewWidget::new(
-                    self.view_size,
-                    self.engine.get_view(id),
-                    self.engine.get_cursor(id),
-                    self.engine.get_selection_rects(id),
-                    0.0,
-                    0.0,
-                )
-                .into()
-            }
-        }
+        widget::view(
+            &self.engine,
+            id,
+            self.view_size,
+            self.scale_factor,
+            &self.scale_observer,
+            move |event| match event {
+                ViewEvent::Resize(size) => Action::Resize(size),
+                ViewEvent::Scale(scale) => Action::SetScaleFactor(scale),
+                ViewEvent::Keyboard(event) => Action::SendKeyboardEvent(event),
+                ViewEvent::Mouse(event, point) => Action::SendMouseEvent(event, point),
+            },
+        )
     }
 
     /// Get the current view's image info for direct rendering
@@ -585,191 +548,5 @@ impl<Message: Send + Clone + 'static> WebView<crate::engines::servo::Servo, Mess
     /// timer when running with the `servo` feature.
     pub fn subscription(&self) -> iced::Subscription<Action> {
         self.engine.subscription()
-    }
-}
-
-struct WebViewWidget<'a> {
-    handle: core_image::Handle,
-    cursor: Interaction,
-    bounds: Size<u32>,
-    selection_rects: &'a [[f32; 4]],
-    scroll_y: f32,
-    content_height: f32,
-}
-
-impl<'a> WebViewWidget<'a> {
-    fn new(
-        bounds: Size<u32>,
-        image_info: &ImageInfo,
-        cursor: Interaction,
-        selection_rects: &'a [[f32; 4]],
-        scroll_y: f32,
-        content_height: f32,
-    ) -> Self {
-        Self {
-            handle: image_info.as_handle(),
-            cursor,
-            bounds,
-            selection_rects,
-            scroll_y,
-            content_height,
-        }
-    }
-}
-
-impl<'a, Renderer, Theme> Widget<Action, Theme, Renderer> for WebViewWidget<'a>
-where
-    Renderer: iced::advanced::Renderer
-        + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
-{
-    fn size(&self) -> Size<Length> {
-        Size {
-            width: Length::Fill,
-            height: Length::Fill,
-        }
-    }
-
-    fn layout(
-        &mut self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::Node::new(limits.max())
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-
-        if self.content_height > 0.0 {
-            // Draw rect is in logical coords; iced scales it to physical by the
-            // window scale factor, matching the physically-sized pixel buffer.
-            // content_height and scroll_y are logical — no scale applied here.
-            renderer.with_layer(bounds, |renderer| {
-                let image_bounds = Rectangle {
-                    x: bounds.x,
-                    y: bounds.y - self.scroll_y,
-                    width: bounds.width,
-                    height: self.content_height,
-                };
-                renderer.draw_image(
-                    core_image::Image::new(self.handle.clone())
-                        .filter_method(core_image::FilterMethod::Nearest),
-                    image_bounds,
-                    *viewport,
-                );
-            });
-        } else {
-            renderer.draw_image(
-                core_image::Image::new(self.handle.clone())
-                    .filter_method(core_image::FilterMethod::Nearest),
-                bounds,
-                *viewport,
-            );
-        }
-
-        // Selection highlights — stored in document coordinates,
-        // offset by scroll_y to match the scrolled content image.
-        if !self.selection_rects.is_empty() {
-            let rects = self.selection_rects;
-            let scroll_y = self.scroll_y;
-            renderer.with_layer(bounds, |renderer| {
-                let highlight = iced::Color::from_rgba(0.26, 0.52, 0.96, 0.3);
-                for rect in rects {
-                    let quad_bounds = Rectangle {
-                        x: bounds.x + rect[0],
-                        y: bounds.y + rect[1] - scroll_y,
-                        width: rect[2],
-                        height: rect[3],
-                    };
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: quad_bounds,
-                            ..renderer::Quad::default()
-                        },
-                        highlight,
-                    );
-                }
-            });
-        }
-    }
-
-    fn update(
-        &mut self,
-        _state: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _renderer: &Renderer,
-        shell: &mut Shell<'_, Action>,
-        _viewport: &Rectangle,
-    ) {
-        let size = Size::new(
-            layout.bounds().width.round() as u32,
-            layout.bounds().height.round() as u32,
-        );
-        if self.bounds != size {
-            self.bounds = size;
-            shell.publish(Action::Resize(size));
-        }
-
-        match event {
-            Event::Keyboard(event) => {
-                if let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(c),
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if modifiers.command() && c.as_str() == "c" {
-                        shell.publish(Action::CopySelection);
-                    }
-                }
-                shell.publish(Action::SendKeyboardEvent(event.clone()));
-            }
-            Event::Mouse(event) => {
-                if let Some(point) = cursor.position_in(layout.bounds()) {
-                    shell.publish(Action::SendMouseEvent(*event, point));
-                } else if matches!(event, mouse::Event::CursorLeft) {
-                    shell.publish(Action::SendMouseEvent(*event, Point::ORIGIN));
-                }
-            }
-            _ => (),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-        _renderer: &Renderer,
-    ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
-            self.cursor
-        } else {
-            mouse::Interaction::Idle
-        }
-    }
-}
-
-impl<'a, Message: 'a, Renderer, Theme> From<WebViewWidget<'a>>
-    for Element<'a, Message, Theme, Renderer>
-where
-    Renderer: advanced::Renderer + advanced::image::Renderer<Handle = advanced::image::Handle>,
-    WebViewWidget<'a>: Widget<Message, Theme, Renderer>,
-{
-    fn from(widget: WebViewWidget<'a>) -> Self {
-        Self::new(widget)
     }
 }

@@ -1,57 +1,17 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use iced::mouse::{self, Interaction};
 use iced::wgpu;
 use iced::widget::shader;
-use iced::{keyboard, Event, Point, Rectangle, Size};
+use iced::Rectangle;
 
-use crate::webview::basic::Action;
-use crate::{FramePixels, ImageInfo};
+use crate::FramePixels;
 
 #[cfg(feature = "blitz")]
 use crate::engines::GpuFrameHandle;
 
-/// Shader-based rendering for servo webview content.
-///
-/// Uses direct GPU texture updates (`queue.write_texture()`) instead of iced's
-/// image Handle cache, avoiding the texture allocation churn and visible
-/// flickering that happens during rapid frame updates (e.g. scrolling).
-pub struct WebViewShaderProgram<'a> {
-    image_info: &'a ImageInfo,
-    cursor: Interaction,
-    scale_observer: Arc<AtomicU32>,
-    #[cfg(feature = "blitz")]
-    gpu_frame: Option<GpuFrameHandle>,
-}
-
-impl<'a> WebViewShaderProgram<'a> {
-    pub fn new(
-        image_info: &'a ImageInfo,
-        cursor: Interaction,
-        scale_observer: Arc<AtomicU32>,
-    ) -> Self {
-        Self {
-            image_info,
-            cursor,
-            scale_observer,
-            #[cfg(feature = "blitz")]
-            gpu_frame: None,
-        }
-    }
-
-    #[cfg(feature = "blitz")]
-    pub fn with_gpu_frame(mut self, handle: Option<GpuFrameHandle>) -> Self {
-        self.gpu_frame = handle;
-        self
-    }
-}
-
-#[derive(Default)]
-pub struct ShaderState {
-    bounds: Size<u32>,
-}
-
+/// Draws a frame through a texture of its own instead of iced's image cache, which would
+/// allocate a new one for every frame and flicker while scrolling.
 pub struct WebViewPrimitive {
     pub(crate) pixels: FramePixels,
     pub(crate) width: u32,
@@ -379,85 +339,6 @@ impl shader::Pipeline for WebViewPipeline {
             #[cfg(feature = "blitz")]
             vello: std::sync::Mutex::new(None),
         }
-    }
-}
-
-// -- Program ------------------------------------------------------------------
-
-impl<'a> shader::Program<Action> for WebViewShaderProgram<'a> {
-    type State = ShaderState;
-    type Primitive = WebViewPrimitive;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<shader::Action<Action>> {
-        let size = Size::new(bounds.width.round() as u32, bounds.height.round() as u32);
-        if state.bounds != size {
-            state.bounds = size;
-            return Some(shader::Action::publish(Action::Resize(size)));
-        }
-
-        match event {
-            Event::Keyboard(event) => {
-                if let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(c),
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if modifiers.command() && c.as_str() == "c" {
-                        return Some(shader::Action::publish(Action::CopySelection));
-                    }
-                }
-                Some(shader::Action::publish(Action::SendKeyboardEvent(
-                    event.clone(),
-                )))
-            }
-            Event::Mouse(event) => {
-                if let Some(point) = cursor.position_in(bounds) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        *event, point,
-                    )))
-                } else if matches!(event, mouse::Event::CursorLeft) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        *event,
-                        Point::ORIGIN,
-                    )))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        _cursor: mouse::Cursor,
-        _bounds: Rectangle,
-    ) -> Self::Primitive {
-        WebViewPrimitive {
-            pixels: self.image_info.pixels(),
-            width: self.image_info.image_width(),
-            height: self.image_info.image_height(),
-            scale_observer: self.scale_observer.clone(),
-            #[cfg(feature = "blitz")]
-            gpu_frame: self.gpu_frame.clone(),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Self::State,
-        _bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Interaction {
-        self.cursor
     }
 }
 

@@ -15,9 +15,9 @@ use crate::ImageInfo;
 use dpi::PhysicalSize;
 use servo::{
     Cursor, InputEvent, KeyboardEvent, MouseButton as ServoMouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo as ServoInstance, ServoBuilder,
-    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent,
-    WheelMode,
+    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, RenderingContext,
+    Servo as ServoInstance, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
+    WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
 use servo::{
     DeviceIndependentPixel, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, WebViewPoint,
@@ -397,11 +397,16 @@ impl Engine for Servo {
     }
 
     fn handle_mouse_event(&mut self, id: ViewId, point: Point, event: mouse::Event) {
-        let device_point =
-            DevicePoint::new(point.x * self.scale_factor, point.y * self.scale_factor);
+        let scale = self.scale_factor;
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
+        // Servo ignores events outside the view, and would miss the end of a drag.
+        let size = physical_size(view.size, scale);
+        let device_point = DevicePoint::new(
+            (point.x * scale).clamp(0.0, (size.width - 1) as f32),
+            (point.y * scale).clamp(0.0, (size.height - 1) as f32),
+        );
         view.last_cursor = device_point;
 
         match event {
@@ -431,6 +436,12 @@ impl Engine for Servo {
                         point: WebViewPoint::Device(device_point),
                         is_compatibility_event_for_touch: false,
                     }));
+            }
+            mouse::Event::CursorLeft => {
+                view.webview
+                    .notify_input_event(InputEvent::MouseLeftViewport(
+                        MouseLeftViewportEvent::default(),
+                    ));
             }
             mouse::Event::WheelScrolled { delta } => {
                 let _ = view;

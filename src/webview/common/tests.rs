@@ -30,6 +30,8 @@ struct FakeView {
     staged: Vec<String>,
     shown: Vec<String>,
     clicked: Option<String>,
+    selected: Option<String>,
+    keys: usize,
     scrolled_to: Option<String>,
 }
 
@@ -73,7 +75,15 @@ impl Engine for Fake {
     fn handles_urls(&self) -> bool {
         self.native_urls
     }
-    fn handle_keyboard_event(&mut self, _: ViewId, _: keyboard::Event) {}
+    fn set_scale_factor(&mut self, _: f32) {
+        self.views.values_mut().for_each(|view| view.dirty = true);
+    }
+    fn handle_keyboard_event(&mut self, id: ViewId, _: keyboard::Event) {
+        self.view(id).keys += 1;
+    }
+    fn get_selected_text(&self, id: ViewId) -> Option<String> {
+        self.views[&id].selected.clone()
+    }
     fn handle_mouse_event(&mut self, _: ViewId, _: Point, _: mouse::Event) {}
     fn scroll(&mut self, _: ViewId, _: mouse::ScrollDelta) {}
     fn goto(&mut self, id: ViewId, page: PageType) {
@@ -167,6 +177,7 @@ trait Webview: Sized {
     fn with_callbacks(self, log: &Log) -> Self;
     fn engine(&mut self) -> &mut Fake;
     fn loads(&mut self) -> &mut Loads;
+    fn observer(&self) -> &AtomicU32;
     /// Creates a view and, in `basic`, makes it the current one.
     fn create(&mut self, page: PageType) -> ViewId;
     fn close(&mut self, id: ViewId);
@@ -174,6 +185,8 @@ trait Webview: Sized {
     fn refresh(&mut self, id: ViewId) -> Task;
     fn click(&mut self, id: ViewId);
     fn press_key(&mut self, id: ViewId);
+    fn key(&mut self, id: ViewId, event: keyboard::Event);
+    fn copy(&mut self, id: ViewId);
     fn resize(&mut self, size: Size<u32>);
     fn scale(&mut self, factor: f32);
     fn set_remote(&mut self, enabled: bool);
@@ -235,7 +248,7 @@ impl Webview for Basic {
         })
     }
     fn with_callbacks(self, log: &Log) -> Self {
-        let (urls, titles) = (Arc::clone(log), Arc::clone(log));
+        let (urls, titles, copies) = (Arc::clone(log), Arc::clone(log), Arc::clone(log));
         self.on_url_change(move |url| {
             urls.lock().unwrap().push(format!("url {url}"));
             String::new()
@@ -244,12 +257,19 @@ impl Webview for Basic {
             titles.lock().unwrap().push(title);
             String::new()
         })
+        .on_copy(move |text| {
+            copies.lock().unwrap().push(format!("copy {text}"));
+            String::new()
+        })
     }
     fn engine(&mut self) -> &mut Fake {
         &mut self.engine
     }
     fn loads(&mut self) -> &mut Loads {
         &mut self.loads
+    }
+    fn observer(&self) -> &AtomicU32 {
+        &self.scale_observer
     }
     fn create(&mut self, page: PageType) -> ViewId {
         let _ = self.update(basic::Action::CreateView(page));
@@ -276,6 +296,14 @@ impl Webview for Basic {
     fn press_key(&mut self, id: ViewId) {
         self.show(id);
         let _ = self.update(basic::Action::SendKeyboardEvent(key_press()));
+    }
+    fn key(&mut self, id: ViewId, event: keyboard::Event) {
+        self.show(id);
+        let _ = self.update(basic::Action::SendKeyboardEvent(event));
+    }
+    fn copy(&mut self, id: ViewId) {
+        self.show(id);
+        let _ = self.update(basic::Action::CopySelection);
     }
     fn resize(&mut self, size: Size<u32>) {
         let _ = self.update(basic::Action::Resize(size));
@@ -326,7 +354,7 @@ impl Webview for Advanced {
         })
     }
     fn with_callbacks(self, log: &Log) -> Self {
-        let (urls, titles) = (Arc::clone(log), Arc::clone(log));
+        let (urls, titles, copies) = (Arc::clone(log), Arc::clone(log), Arc::clone(log));
         self.on_url_change(move |_, url| {
             urls.lock().unwrap().push(format!("url {url}"));
             String::new()
@@ -335,12 +363,19 @@ impl Webview for Advanced {
             titles.lock().unwrap().push(title);
             String::new()
         })
+        .on_copy(move |text| {
+            copies.lock().unwrap().push(format!("copy {text}"));
+            String::new()
+        })
     }
     fn engine(&mut self) -> &mut Fake {
         &mut self.engine
     }
     fn loads(&mut self) -> &mut Loads {
         &mut self.loads
+    }
+    fn observer(&self) -> &AtomicU32 {
+        &self.scale_observer
     }
     fn create(&mut self, page: PageType) -> ViewId {
         let _ = self.update(advanced::Action::CreateView(page));
@@ -360,6 +395,12 @@ impl Webview for Advanced {
     }
     fn press_key(&mut self, id: ViewId) {
         let _ = self.update(advanced::Action::SendKeyboardEvent(id, key_press()));
+    }
+    fn key(&mut self, id: ViewId, event: keyboard::Event) {
+        let _ = self.update(advanced::Action::SendKeyboardEvent(id, event));
+    }
+    fn copy(&mut self, id: ViewId) {
+        let _ = self.update(advanced::Action::CopySelection(id));
     }
     fn resize(&mut self, size: Size<u32>) {
         let _ = self.update(advanced::Action::Resize(size));
@@ -431,6 +472,9 @@ on_both! {
     remote_content_on_needs_a_new_load
     remote_content_on_spares_the_page_being_left
     session_without_a_tick
+    new_scale_renders_at_once
+    observed_scale_wins
+    copy_key_copies_once_per_press
 }
 
 const A: &str = "https://a.example/";
@@ -834,4 +878,73 @@ fn advanced_updates_images_with_a_single_view_too() {
     webview.image(id, "1", 0);
     let _ = webview.update(advanced::Action::Update(id));
     assert_eq!(webview.engine.view(id).shown, ["1"]);
+}
+
+fn new_scale_renders_at_once<W: Webview>() {
+    let mut webview = W::new();
+    let id = webview.create(html("mail"));
+    let renders = webview.view(id).renders;
+    webview.scale(2.0);
+    assert_eq!(webview.view(id).renders, renders + 1);
+    webview.scale(2.0);
+    assert_eq!(webview.view(id).renders, renders + 1);
+}
+
+/// The window scale queried from iced lacks the app's own factor.
+fn observed_scale_wins<W: Webview>() {
+    let mut webview = W::new();
+    let id = webview.create(html("mail"));
+    webview
+        .observer()
+        .store(1.5f32.to_bits(), Ordering::Relaxed);
+    webview.scale(1.5);
+    let renders = webview.view(id).renders;
+    webview.scale(1.0);
+    assert_eq!(webview.view(id).renders, renders);
+    // Only the widget compares the scale. Another window can have stored a different one.
+    webview.observer().store(3f32.to_bits(), Ordering::Relaxed);
+    let _ = webview.tick();
+    assert_eq!(webview.view(id).renders, renders);
+}
+
+fn copy_key_copies_once_per_press<W: Webview>() {
+    use keyboard::key::{Code, Physical};
+    let press = |character: &str, code, modifiers, repeat| {
+        let key = keyboard::Key::Character(character.into());
+        keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        }
+    };
+    let command = keyboard::Modifiers::COMMAND;
+    let log = Log::default();
+    let mut webview = W::new().with_callbacks(&log);
+    let id = webview.create(html("mail"));
+    log.lock().unwrap().clear();
+    let copies = || std::mem::take(&mut *log.lock().unwrap());
+
+    webview.key(id, press("c", Code::KeyC, command, false));
+    assert!(copies().is_empty(), "nothing is selected");
+
+    webview.view(id).selected = Some("text".into());
+    webview.key(id, press("c", Code::KeyC, command, false));
+    webview.key(id, press("c", Code::KeyC, command, true));
+    assert_eq!(copies(), ["copy text"]);
+    webview.key(id, press("\u{441}", Code::KeyC, command, false));
+    assert_eq!(copies(), ["copy text"], "Cyrillic layout");
+    webview.key(
+        id,
+        press("c", Code::KeyC, keyboard::Modifiers::empty(), false),
+    );
+    webview.key(id, press("v", Code::KeyV, command, false));
+    assert!(copies().is_empty());
+    assert_eq!(webview.view(id).keys, 6, "the engine gets every key");
+
+    webview.copy(id);
+    assert_eq!(copies(), ["copy text"]);
 }

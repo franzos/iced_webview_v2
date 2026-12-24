@@ -388,8 +388,10 @@ fn rebuild_document(view: &mut LitehtmlView) {
 /// Resizes the pixel buffer to the full content height, which layout doesn't see.
 fn capture_frame(view: &mut LitehtmlView) {
     let w = view.size.width;
-    // `rebuild_document` keeps the content height within `max_render_height`.
-    let full_h = (view.content_height.ceil() as u32).max(1);
+    // `rebuild_document` keeps the content height within `max_render_height`. A short page still
+    // paints its background over the whole view.
+    let max_height = max_render_height(w, view.container().inner().scale_factor());
+    let full_h = (view.content_height.ceil() as u32).max(view.size.height.min(max_height));
 
     // Frees the previous frame, or three of them exist below.
     view.last_frame = ImageInfo::blank(1, 1);
@@ -1135,6 +1137,17 @@ mod tests {
             assert_eq!(frame.image_height(), physical(height, scale));
             engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -1e9 });
             assert_eq!(engine.get_scroll_y(id), height as f32 - 1080.0);
+        }
+    }
+
+    #[test]
+    fn background_of_a_short_page_fills_the_view() {
+        for rule in ["body{background:#f00}", "html{background:#f00}"] {
+            let (mut engine, id) = show(&format!("<style>{rule}</style><p>"));
+            assert_eq!(red_pixels(&engine, id), 800 * 600, "{rule}");
+            assert!(engine.get_content_height(id) < 100.0);
+            engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -100.0 });
+            assert_eq!(engine.get_scroll_y(id), 0.0);
         }
     }
 

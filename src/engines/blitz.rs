@@ -534,6 +534,9 @@ impl Engine for Blitz {
             }
             mouse::Event::CursorLeft => {
                 if let Some(view) = self.views.get_mut(id) {
+                    if let Some(ref mut doc) = view.document {
+                        doc.clear_hover();
+                    }
                     view.cursor = Interaction::Idle;
                 }
             }
