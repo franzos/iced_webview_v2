@@ -1,18 +1,18 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 
+use super::blitz_net::Provider;
 use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager};
 use crate::ImageInfo;
 
 use anyrender_vello::VelloScenePainter;
 use blitz_dom::{Document, DocumentConfig};
 use blitz_html::HtmlDocument;
-use blitz_net::Provider;
 use blitz_paint::paint_scene;
 use blitz_traits::events::{
     BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
@@ -20,7 +20,7 @@ use blitz_traits::events::{
     PointerCoords, PointerDetails, UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
-use blitz_traits::net::{AbortController, AbortSignal, Method, NetProvider};
+use blitz_traits::net::{Method, NetProvider};
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
 use blitz_traits::time::Timestamp;
 use cursor_icon::CursorIcon;
@@ -63,9 +63,13 @@ impl ShellProvider for WebviewShell {
 
 struct BlitzView {
     document: Option<HtmlDocument>,
-    net_provider: Arc<dyn NetProvider>,
-    /// Ends the requests of the document.
-    abort: AbortController,
+    /// The source of the document, for `refresh`.
+    html: String,
+    net: Arc<Provider>,
+    /// Whether remote content was on when the page being fetched was requested.
+    pending_remote: bool,
+    /// Where to scroll to once the page has a layout.
+    fragment: Option<String>,
     nav_capture: Arc<Mutex<Option<String>>>,
     cursor_icon: Arc<Mutex<CursorIcon>>,
     redraw_requested: Arc<AtomicBool>,
@@ -80,13 +84,14 @@ struct BlitzView {
     /// Tracked across CursorMoved events so PointerMove dispatches carry
     /// accurate button state — Blitz uses it to detect drag-selection.
     mouse_buttons: MouseEventButtons,
-    /// Until when the view is rendered periodically, which picks up the images and
-    /// stylesheets that blitz_net fetched. Resolving large documents is expensive.
-    resource_deadline: Option<Instant>,
-    /// When the last of these renders was due.
-    last_resolve: Instant,
     size: Size<u32>,
     scale: f32,
+}
+
+impl Drop for BlitzView {
+    fn drop(&mut self) {
+        self.net.block_remote();
+    }
 }
 
 /// HTML rendering engine backed by Blitz (Stylo + Taffy + Vello).
@@ -98,6 +103,7 @@ pub struct Blitz {
     views: ViewManager<BlitzView>,
     scale_factor: f32,
     color_scheme: ColorScheme,
+    remote_content: bool,
 }
 
 fn detect_color_scheme() -> ColorScheme {
@@ -121,6 +127,7 @@ impl Default for Blitz {
             views: ViewManager::default(),
             scale_factor: 1.0,
             color_scheme: detect_color_scheme(),
+            remote_content: true,
         }
     }
 }
@@ -140,11 +147,6 @@ fn cursor_icon_to_interaction(icon: CursorIcon) -> Interaction {
         CursorIcon::Wait | CursorIcon::Progress => Interaction::Idle,
         _ => Interaction::Idle,
     }
-}
-
-/// Create a new net provider for sub-resource fetching.
-fn new_net_provider() -> Arc<dyn NetProvider> {
-    Provider::shared(None)
 }
 
 /// Rounded up, or a view at a fractional position lacks its last column.
@@ -181,37 +183,45 @@ fn pointer_event(
     }
 }
 
-/// Parse HTML into a Blitz document with the given configuration.
-#[allow(clippy::too_many_arguments)]
-fn create_document(
-    html: &str,
-    base_url: &str,
-    net: &Arc<dyn NetProvider>,
-    nav: &Arc<LinkCapture>,
-    shell: &Arc<WebviewShell>,
-    size: Size<u32>,
-    scale: f32,
-    color_scheme: ColorScheme,
-    abort: AbortSignal,
-) -> HtmlDocument {
-    let (phys_w, phys_h) = physical_size(size, scale);
+/// Parse the HTML of a view into a document.
+fn create_document(view: &BlitzView, color_scheme: ColorScheme) -> HtmlDocument {
+    let (phys_w, phys_h) = physical_size(view.size, view.scale);
 
     let config = DocumentConfig {
-        base_url: if base_url.is_empty() {
-            None
-        } else {
-            Some(base_url.to_string())
-        },
-        net_provider: Some(Arc::clone(net)),
-        navigation_provider: Some(Arc::clone(nav) as Arc<dyn NavigationProvider>),
-        shell_provider: Some(Arc::clone(shell) as Arc<dyn ShellProvider>),
-        viewport: Some(Viewport::new(phys_w, phys_h, scale, color_scheme)),
-        abort_signal: Some(abort),
+        base_url: (!view.url.is_empty()).then(|| view.url.clone()),
+        net_provider: Some(Arc::clone(&view.net) as Arc<dyn NetProvider>),
+        navigation_provider: Some(Arc::new(LinkCapture(Arc::clone(&view.nav_capture)))),
+        shell_provider: Some(Arc::new(WebviewShell {
+            cursor: Arc::clone(&view.cursor_icon),
+            redraw_requested: Arc::clone(&view.redraw_requested),
+        })),
+        viewport: Some(Viewport::new(phys_w, phys_h, view.scale, color_scheme)),
         time_origin: now(),
         ..Default::default()
     };
 
-    HtmlDocument::from_html(html, config)
+    HtmlDocument::from_html(&view.html, config)
+}
+
+/// Show a page, and end the requests of the one before.
+fn load_html(view: &mut BlitzView, html: String, remote: bool, color_scheme: ColorScheme) {
+    view.net.block_remote();
+    view.net = Arc::new(Provider::new(remote));
+    view.fragment = None;
+    view.html = html;
+    let doc = create_document(view, color_scheme);
+    view.title = document_title(&doc);
+    view.document = Some(doc);
+    view.needs_render = true;
+}
+
+/// Render a view if it changed or Blitz asked for it, as it does when a resource arrives.
+fn render_if_needed(view: &mut BlitzView) {
+    // Cleared first, so that what arrives during the render causes another one.
+    let requested = view.redraw_requested.swap(false, Ordering::AcqRel);
+    if requested || view.needs_render {
+        render_view(view);
+    }
 }
 
 /// Paint the visible viewport into a `vello::Scene` and publish it for the
@@ -227,6 +237,11 @@ fn render_view(view: &mut BlitzView) {
     if let Some(doc) = view.document.as_mut() {
         // Applies loaded resources, hover styles, a new size and the state of animations.
         doc.resolve_and_settle(now(), None);
+        if !doc.has_pending_critical_resources() {
+            if let Some(fragment) = view.fragment.take() {
+                doc.scroll_to_fragment(&fragment);
+            }
+        }
         let mut painter = VelloScenePainter::new(&mut scene);
         // From beta.8 on, the third argument is a zoom on top of the scale and has to be 1.0.
         paint_scene(&mut painter, doc, view.scale as f64, width, height, 0, 0);
@@ -241,12 +256,6 @@ fn render_view(view: &mut BlitzView) {
     view.last_frame = ImageInfo::blank(1, 1);
 }
 
-/// How long to wait for the resources of a new page.
-const RESOURCE_DRAIN_WINDOW: Duration = Duration::from_secs(30);
-
-/// Interval between the renders that pick up resources.
-const RESOLVE_INTERVAL: Duration = Duration::from_secs(1);
-
 /// Extract the `<title>` text. Blitz has no JavaScript, so the title is
 /// fixed once the document is parsed.
 fn document_title(doc: &HtmlDocument) -> String {
@@ -258,7 +267,7 @@ fn document_title(doc: &HtmlDocument) -> String {
 impl Engine for Blitz {
     /// Blitz cannot fetch the initial HTML page from a URL — the widget layer
     /// handles that via `fetch_html`. However, all sub-resource fetching
-    /// (images, CSS `@import`) is handled internally by `blitz_net::Provider`,
+    /// (images, stylesheets, fonts) is handled internally by its net provider,
     /// so the widget layer's image pipeline (`take_pending_images`,
     /// `load_image_from_bytes`) is not used. Returning `false` here is correct
     /// for its intended purpose: telling the widget layer to fetch page HTML.
@@ -272,114 +281,55 @@ impl Engine for Blitz {
 
     fn update(&mut self) {
         for view in self.views.values_mut() {
-            // Pick up Blitz's internal request_redraw signal (scroll, hover,
-            // resource arrival, IME, etc.) and convert it to a render request.
-            if view.redraw_requested.swap(false, Ordering::AcqRel) {
-                view.needs_render = true;
-            }
             // Blitz doesn't request redraws while animating.
-            if view.document.as_ref().is_some_and(|doc| doc.is_animating()) {
-                view.needs_render = true;
-            }
-            if let Some(deadline) = view.resource_deadline {
-                let now = Instant::now();
-                if now >= deadline {
-                    view.resource_deadline = None;
-                    view.needs_render = true;
-                } else if now.duration_since(view.last_resolve) >= RESOLVE_INTERVAL {
-                    view.last_resolve = now;
-                    view.needs_render = true;
-                }
-            }
+            view.needs_render |= view.document.as_ref().is_some_and(|doc| doc.is_animating());
         }
     }
 
     fn render(&mut self) {
-        for view in self.views.values_mut() {
-            if view.needs_render {
-                render_view(view);
-            }
-        }
+        self.views.values_mut().for_each(render_if_needed);
     }
 
     fn request_render(&mut self, id: ViewId) {
-        let Some(view) = self.views.get_mut(id) else {
-            return;
-        };
-        if view.needs_render {
-            render_view(view);
+        if let Some(view) = self.views.get_mut(id) {
+            render_if_needed(view);
         }
     }
 
     fn new_view(&mut self, size: Size<u32>, content: Option<PageType>) -> ViewId {
-        let w = size.width.max(1);
-        let h = size.height.max(1);
-        let size = Size::new(w, h);
-
-        let nav_capture = Arc::new(Mutex::new(None));
-        let cursor_icon = Arc::new(Mutex::new(CursorIcon::Default));
-        let redraw_requested = Arc::new(AtomicBool::new(false));
-        let net = new_net_provider();
-        let nav = Arc::new(LinkCapture(Arc::clone(&nav_capture)));
-        let shell = Arc::new(WebviewShell {
-            cursor: Arc::clone(&cursor_icon),
-            redraw_requested: Arc::clone(&redraw_requested),
-        });
-
-        let (html, url) = match &content {
-            Some(PageType::Html(html)) => (html.clone(), String::new()),
-            Some(PageType::Url(url)) => (String::new(), url.clone()),
-            None => (String::new(), String::new()),
-        };
-
-        let abort = AbortController::default();
-        let document = if !html.is_empty() {
-            Some(create_document(
-                &html,
-                &url,
-                &net,
-                &nav,
-                &shell,
-                size,
-                self.scale_factor,
-                self.color_scheme,
-                abort.signal.clone(),
-            ))
-        } else {
-            None
-        };
-        let has_document = document.is_some();
-
-        let title = document.as_ref().map(document_title).unwrap_or_default();
-
         let mut view = BlitzView {
-            document,
-            net_provider: net,
-            abort,
-            nav_capture,
-            cursor_icon,
-            redraw_requested,
-            url,
-            title,
+            document: None,
+            html: String::new(),
+            net: Arc::new(Provider::new(self.remote_content)),
+            pending_remote: true,
+            fragment: None,
+            nav_capture: Arc::default(),
+            cursor_icon: Arc::new(Mutex::new(CursorIcon::Default)),
+            redraw_requested: Arc::default(),
+            url: String::new(),
+            title: String::new(),
             cursor: Interaction::Idle,
             last_frame: ImageInfo::blank(1, 1),
-            gpu_frame: Arc::new(Mutex::new(None)),
+            gpu_frame: Arc::default(),
             needs_render: true,
             mouse_buttons: MouseEventButtons::None,
-            resource_deadline: has_document.then(|| Instant::now() + RESOURCE_DRAIN_WINDOW),
-            last_resolve: Instant::now(),
-            size,
+            size: Size::new(size.width.max(1), size.height.max(1)),
             scale: self.scale_factor,
         };
+        match content {
+            Some(PageType::Html(html)) => {
+                load_html(&mut view, html, self.remote_content, self.color_scheme);
+            }
+            Some(PageType::Url(url)) => view.url = url,
+            None => {}
+        }
 
-        render_view(&mut view);
+        render_if_needed(&mut view);
         self.views.insert(view)
     }
 
     fn remove_view(&mut self, id: ViewId) {
-        if let Some(view) = self.views.remove(id) {
-            view.abort.abort();
-        }
+        self.views.remove(id);
     }
 
     fn has_view(&self, id: ViewId) -> bool {
@@ -517,6 +467,7 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
+        view.fragment = None;
         let Some(ref mut doc) = view.document else {
             return;
         };
@@ -554,37 +505,14 @@ impl Engine for Blitz {
     }
 
     fn goto(&mut self, id: ViewId, page_type: PageType) {
-        let color_scheme = self.color_scheme;
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
         match page_type {
             PageType::Html(html) => {
-                let nav = Arc::new(LinkCapture(Arc::clone(&view.nav_capture)));
-                let shell = Arc::new(WebviewShell {
-                    cursor: Arc::clone(&view.cursor_icon),
-                    redraw_requested: Arc::clone(&view.redraw_requested),
-                });
-                let net = new_net_provider();
-                view.net_provider = Arc::clone(&net);
-                std::mem::take(&mut view.abort).abort();
-
-                let doc = create_document(
-                    &html,
-                    &view.url,
-                    &net,
-                    &nav,
-                    &shell,
-                    view.size,
-                    view.scale,
-                    color_scheme,
-                    view.abort.signal.clone(),
-                );
-                view.title = document_title(&doc);
-                view.document = Some(doc);
-                view.needs_render = true;
-                view.resource_deadline = Some(Instant::now() + RESOURCE_DRAIN_WINDOW);
-                view.last_resolve = Instant::now();
+                let requested = std::mem::replace(&mut view.pending_remote, true);
+                let remote = self.remote_content && requested;
+                load_html(view, html, remote, self.color_scheme);
             }
             PageType::Url(url) => {
                 view.url = url;
@@ -596,7 +524,28 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
-        view.needs_render = true;
+        let Some(scroll) = view.document.as_ref().map(|doc| doc.viewport_scroll()) else {
+            return;
+        };
+        let html = std::mem::take(&mut view.html);
+        load_html(view, html, self.remote_content, self.color_scheme);
+        if let Some(doc) = &mut view.document {
+            doc.set_viewport_scroll(scroll);
+        }
+    }
+
+    fn set_remote_content(&mut self, enabled: bool) -> bool {
+        self.remote_content = enabled;
+        if !enabled {
+            self.views.values().for_each(|view| view.net.block_remote());
+        }
+        true
+    }
+
+    fn page_requested(&mut self, id: ViewId) {
+        if let Some(view) = self.views.get_mut(id) {
+            view.pending_remote = self.remote_content;
+        }
     }
 
     fn go_forward(&mut self, _id: ViewId) {}
@@ -658,6 +607,10 @@ impl Engine for Blitz {
         let Some(ref mut doc) = view.document else {
             return false;
         };
+        if doc.has_pending_critical_resources() {
+            view.fragment = Some(fragment.to_string());
+            return false;
+        }
         let found = doc.scroll_to_fragment(fragment);
         view.needs_render |= found;
         found
@@ -734,6 +687,7 @@ fn iced_keyboard_to_blitz(event: keyboard::Event) -> Option<BlitzKeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engines::blitz_net::tests::Gate;
 
     #[test]
     fn render_publishes_a_scene_with_a_new_generation() {
@@ -895,7 +849,7 @@ mod tests {
              <input value='some words' style='width:300px;height:30px'>",
         );
         click(&mut engine, id, 20.0);
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(std::time::Duration::from_millis(600));
         click(&mut engine, id, 20.0);
         let key = character("-");
         engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::empty()));
@@ -923,8 +877,7 @@ mod tests {
                 "<style>@keyframes in{{from{{opacity:0}}to{{opacity:1}}}}\
                  p{{animation:in {duration}}}</style><p>x"
             ));
-            engine.views.get_mut(id).unwrap().resource_deadline = None;
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(100));
             for _ in 0..10 {
                 engine.update();
                 engine.render();
@@ -932,6 +885,238 @@ mod tests {
             engine.update();
             let dirty = engine.views.get(id).unwrap().needs_render;
             assert_eq!(dirty, animating, "{duration}");
+        }
+    }
+
+    use crate::fetch::tests::{send, serve, stay_silent};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::runtime::Runtime;
+
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'/>";
+
+    /// Ticks until the condition holds.
+    fn tick_until(engine: &mut Blitz, what: &str, done: impl Fn(&Blitz) -> bool) {
+        let start = Instant::now();
+        while !done(engine) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            engine.update();
+            engine.render();
+        }
+    }
+
+    /// Ticks until every request has its answer and what arrived is shown.
+    fn tick_until_loaded(engine: &mut Blitz, runtime: &Runtime) {
+        tick_until(engine, "end of requests", |engine| {
+            // A request asks for a redraw before it ends, so in this order.
+            runtime.metrics().num_alive_tasks() == 0
+                && engine.views.values().all(|view| {
+                    !view.needs_render && !view.redraw_requested.load(Ordering::Acquire)
+                })
+        });
+    }
+
+    fn paints_text(engine: &Blitz, id: ViewId) -> bool {
+        let frame = engine.gpu_frame(id).unwrap();
+        let frame = frame.lock().unwrap();
+        let encoding = frame.as_ref().unwrap().scene.encoding();
+        !encoding.resources.glyphs.is_empty()
+    }
+
+    fn width(engine: &Blitz, id: ViewId, selector: &str) -> f32 {
+        let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+        let node = doc.query_selector(selector).unwrap().unwrap();
+        doc.get_node(node).unwrap().final_layout().size.width
+    }
+
+    #[test]
+    fn stylesheets_in_the_head_that_fail() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let server = serve(|path, _, stream| match path {
+            "/silent.css" => stay_silent(stream),
+            "/ok.css" => send(stream, "200 OK", "", "@import 'nested.css';"),
+            "/nested.css" => send(stream, "200 OK", "", "p{width:70px}"),
+            _ => send(stream, "404 Not Found", "", "p{width:50px}"),
+        });
+        for (name, expected) in [("missing", 200.0), ("silent", 200.0), ("ok", 70.0)] {
+            let mut engine = Blitz::default();
+            let id = engine.new_view(Size::new(200, 100), None);
+            let view = engine.views.get_mut(id).unwrap();
+            let mut net = Provider::new(true);
+            net.load_time = Duration::from_secs(1);
+            view.net = Arc::new(net);
+            view.html = format!(
+                "<head><link rel=stylesheet href='{server}{name}.css'></head>\
+                 <body style='margin:0'><p>x"
+            );
+            view.document = Some(create_document(view, ColorScheme::Light));
+            view.needs_render = true;
+            engine.render();
+            tick_until(&mut engine, name, |engine| {
+                paints_text(engine, id) && width(engine, id, "p") == expected
+            });
+        }
+    }
+
+    #[test]
+    fn images_show_and_an_idle_page_is_not_rendered() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let server = serve(|path, _, stream| match path {
+            "/old.svg" => send(stream, "302 Found", "Location: /new.svg\r\n", ""),
+            "/new.svg" => send(stream, "200 OK", "", SVG),
+            _ => send(stream, "404 Not Found", "", ""),
+        });
+        let (mut engine, id) = page(&format!(
+            "<style>p{{background:url('{server}missing.png')}}</style>\
+             <img id=a src='{server}old.svg'><img id=b src=\"data:image/svg+xml,{SVG}\">\
+             <img src='file:///x.png'><p>x"
+        ));
+        tick_until(&mut engine, "images", |engine| {
+            width(engine, id, "#a") == 20.0 && width(engine, id, "#b") == 20.0
+        });
+        tick_until_loaded(&mut engine, &runtime);
+        let shown = engine.get_view(id).pixels().generation;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            engine.update();
+            engine.request_render(id);
+        }
+        assert_eq!(engine.get_view(id).pixels().generation, shown);
+    }
+
+    /// A server that counts requests, and a page that makes five and two more when hovered.
+    fn tracking() -> (Arc<AtomicUsize>, String) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let server = serve(move |path, _, stream| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            let body = if path == "/a.css" {
+                "@import 'b.css';"
+            } else {
+                ""
+            };
+            send(stream, "200 OK", "", body);
+        });
+        let html = format!(
+            "<style>@import '{server}a.css'; @font-face{{font-family:f;src:url('{server}f.ttf')}}\
+             body{{margin:0}} p{{height:50px;background:url('{server}c.png')}}\
+             p:hover{{background:url('{server}hover.png')}}\
+             @media(min-width:900px){{p{{background:url('{server}wide.png')}}}}</style>\
+             <p>x</p><img src='{server}d.png'>"
+        );
+        (requests, html)
+    }
+
+    #[test]
+    fn remote_content_is_set_per_page() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (requests, html) = tracking();
+        let seen = || requests.swap(0, Ordering::Relaxed);
+        let mut engine = Blitz::default();
+        assert!(engine.set_remote_content(false));
+        let size = Size::new(400, 300);
+        let mail = engine.new_view(size, Some(PageType::Html(html.clone())));
+        tick_until_loaded(&mut engine, &runtime);
+        let requested = engine.new_view(size, None);
+        engine.page_requested(requested);
+
+        // Switched on, the mail stays as it is, whatever happens to it.
+        engine.set_remote_content(true);
+        engine.goto(requested, PageType::Html(html.clone()));
+        mouse(&mut engine, mail, 10.0, MOVED);
+        tick_until_loaded(&mut engine, &runtime);
+        engine.resize(Size::new(1000, 300));
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 0);
+
+        engine.resize(size);
+        let other = engine.new_view(size, Some(PageType::Html(html)));
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 5);
+        engine.refresh(mail);
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 5);
+
+        // Switched off, all of them stop.
+        engine.set_remote_content(false);
+        engine.resize(Size::new(1000, 300));
+        tick_until_loaded(&mut engine, &runtime);
+        engine.refresh(other);
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 0);
+    }
+
+    #[test]
+    fn leaving_a_page_ends_its_requests() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let leave: [fn(&mut Blitz, ViewId); 3] = [
+            |engine, id| engine.goto(id, PageType::Html("<p>x".into())),
+            |engine, id| engine.remove_view(id),
+            |engine, _| *engine = Blitz::default(),
+        ];
+        for leave in leave {
+            let (gate, server) = Gate::serve();
+            let html: String = (0..12)
+                .map(|i| format!("<img src='{server}{i}'><iframe src='{server}f{i}'></iframe>"))
+                .collect();
+            let (mut engine, id) = page(&html);
+            gate.wait_for(8);
+            leave(&mut engine, id);
+            gate.release();
+            // Time for the queued ones to arrive.
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(gate.requests(), 8);
+        }
+    }
+
+    #[test]
+    fn refresh_keeps_the_scroll_position() {
+        let (mut engine, id) = page("<title>t</title><div style='height:2000px'>x");
+        engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 });
+        engine.refresh(id);
+        engine.request_render(id);
+        assert_eq!(engine.get_scroll_y(id), 500.0);
+        assert_eq!(engine.get_title(id), "t");
+        assert!(paints_text(&engine, id));
+    }
+
+    #[test]
+    fn fragment_waits_for_the_stylesheets() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let ready = Arc::new(AtomicBool::new(false));
+        let released = Arc::clone(&ready);
+        let server = serve(move |_, _, stream| {
+            while !released.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            send(stream, "200 OK", "", "#space{height:700px}");
+        });
+        let html = format!(
+            "<head><link rel=stylesheet href='{server}a.css'></head>\
+             <body style='margin:0'><div id=space></div><p id=part>x</p>\
+             <div style='height:2000px'>"
+        );
+        let wheel = mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 };
+        for (scrolled, expected) in [(false, 700.0..750.0), (true, 0.0..1.0)] {
+            ready.store(false, Ordering::Relaxed);
+            let (mut engine, id) = page(&html);
+            assert!(!paints_text(&engine, id));
+            assert!(!engine.scroll_to_fragment(id, "part"));
+            if scrolled {
+                engine.scroll(id, wheel);
+            }
+            ready.store(true, Ordering::Relaxed);
+            tick_until(&mut engine, "layout", |engine| {
+                width(engine, id, "#part") > 0.0
+            });
+            let y = engine.get_scroll_y(id);
+            assert!(expected.contains(&y), "{y}");
         }
     }
 }

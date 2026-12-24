@@ -16,10 +16,10 @@ use reqwest::StatusCode;
 use url::Url;
 
 const MAX_PAGE_SIZE: usize = 2 * 1024 * 1024;
-const MAX_CSS_SIZE: usize = 1024 * 1024;
-const MAX_IMAGE_SIZE: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_CSS_SIZE: usize = 1024 * 1024;
+pub(crate) const MAX_IMAGE_SIZE: usize = 10 * 1024 * 1024;
 /// Time for a page and its stylesheets together, or for one image.
-const LOAD_TIME: Duration = Duration::from_secs(30);
+pub(crate) const LOAD_TIME: Duration = Duration::from_secs(30);
 /// Max number of stylesheets to request per page, imports included.
 const MAX_STYLESHEETS: usize = 50;
 /// Max number of stylesheets to request at the same time.
@@ -33,8 +33,6 @@ const META_PRESCAN_LEN: usize = 1024;
 
 static HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
-        // blitz-net enables reqwest's native-tls, which would otherwise be the default.
-        .tls_backend_rustls()
         .user_agent(concat!("iced_webview/", env!("CARGO_PKG_VERSION")))
         .referer(false)
         .build()
@@ -371,7 +369,7 @@ fn extract_attr(tag: &str, name: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -598,7 +596,9 @@ mod tests {
     }
 
     /// Calls `respond` with the path and head of each request, then closes the connection.
-    fn serve(respond: impl Fn(&str, &str, &mut TcpStream) + Send + Sync + 'static) -> Url {
+    pub(crate) fn serve(
+        respond: impl Fn(&str, &str, &mut TcpStream) + Send + Sync + 'static,
+    ) -> Url {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let respond = Arc::new(respond);
@@ -623,7 +623,7 @@ mod tests {
     }
 
     /// Writes a response. Errors are ignored, because the client may hang up early.
-    fn send(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
+    pub(crate) fn send(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
         let len = body.len();
         let _ = write!(
             stream,
@@ -632,11 +632,11 @@ mod tests {
     }
 
     /// Keeps the connection open until the client hangs up.
-    fn stay_silent(stream: &mut TcpStream) {
+    pub(crate) fn stay_silent(stream: &mut TcpStream) {
         let _ = stream.read(&mut [0]);
     }
 
-    fn send_endless(stream: &mut TcpStream) {
+    pub(crate) fn send_endless(stream: &mut TcpStream) {
         let mut result = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
         while result.is_ok() {
             result = stream.write_all(&[b'a'; 16 * 1024]);

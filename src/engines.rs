@@ -31,6 +31,8 @@ pub use view_manager::ViewManager;
 /// A Blitz implementation of Engine (Stylo + Taffy + Vello)
 #[cfg(feature = "blitz")]
 pub mod blitz;
+#[cfg(feature = "blitz")]
+mod blitz_net;
 
 /// A litehtml implementation of Engine for HTML rendering
 #[cfg(feature = "litehtml")]
@@ -185,6 +187,10 @@ pub trait Engine {
     fn prefetches_css(&self) -> bool {
         true
     }
+
+    /// The webview layer starts fetching a page for this view, to show it with `goto` later.
+    #[doc(hidden)]
+    fn page_requested(&mut self, _id: ViewId) {}
 
     /// Inject fetched image bytes into a view's container, keyed by the
     /// raw `src` value from the HTML. When `redraw_on_ready` is true, the

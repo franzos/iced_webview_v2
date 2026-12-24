@@ -821,6 +821,41 @@ fn remote_content_on_spares_the_page_being_left<W: Webview>() {
     assert_eq!(webview.find_images(id, 1), 1);
 }
 
+#[cfg(feature = "blitz")]
+#[test]
+fn blitz_page_requested_while_remote_content_was_off() {
+    use crate::fetch::tests::{send, serve};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let server = serve(move |_, _, stream| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        send(stream, "200 OK", "", "");
+    });
+    let mut webview = basic::WebView::<crate::Blitz, String>::new().on_action(|_| String::new());
+    let arrive = |webview: &mut basic::WebView<crate::Blitz, String>| {
+        let id = webview.engine.view_ids()[0];
+        let epoch = webview.loads[&id].epoch;
+        let html = format!("<img src='{server}a.png'>");
+        let result = Ok((html, HashMap::new()));
+        let _ = webview.update(basic::Action::FetchComplete(id, A.into(), result, epoch));
+        while runtime.metrics().num_alive_tasks() > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        requests.load(Ordering::Relaxed)
+    };
+
+    assert!(webview.set_remote_content(false));
+    let _ = webview.update(basic::Action::CreateView(PageType::Url(A.into())));
+    let _ = webview.update(basic::Action::ChangeView(0));
+    assert!(webview.set_remote_content(true));
+    assert_eq!(arrive(&mut webview), 0);
+    let _ = webview.update(basic::Action::Refresh);
+    assert_eq!(arrive(&mut webview), 1);
+}
+
 fn session_without_a_tick<W: Webview>() {
     let mut webview = mapped::<W>();
     let id = webview.create(html("mail <img>"));

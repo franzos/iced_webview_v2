@@ -200,7 +200,7 @@ Blitz and litehtml are not full browsers — there's no JavaScript, and renderin
 - **`:hover` CSS rendering** — hover state changes trigger a Stylo re-resolve before paint, so `:hover` styles are visually applied (unlike litehtml).
 - **Keyboard input** — iced keyboard events are wired through to blitz-dom (text input, Tab navigation, arrow keys, copy/paste). Dark mode is detected from `ICED_WEBVIEW_COLOR_SCHEME` env var or GTK theme.
 - **No JavaScript** — by design; Blitz is a CSS rendering engine, not a browser engine.
-- **Image/CSS fetching is internal** — Blitz uses `blitz_net::Provider` to fetch sub-resources (images, CSS `@import`) automatically. It does not participate in the widget layer's manual image pipeline (`take_pending_images`/`load_image_from_bytes`). The widget layer fetches the initial HTML page for URL navigation, but all sub-resource loading is handled by Blitz internally.
+- **Image/CSS fetching is internal** — Blitz fetches sub-resources (images, stylesheets, fonts) automatically, over http(s) and from `data:` URLs. Local files are never read. It does not participate in the widget layer's manual image pipeline (`take_pending_images`/`load_image_from_bytes`). The widget layer fetches the initial HTML page for URL navigation, but all sub-resource loading is handled by Blitz internally.
 - **Build weight** — Stylo (Firefox's CSS engine) adds significant compile time on first build.
 
 ### litehtml
@@ -249,8 +249,8 @@ Blitz and litehtml are not full browsers — there's no JavaScript, and renderin
 | **`:hover` CSS styles** | Yes | Tracked, not rendered | Yes | Yes |
 | **Cursor changes** | Yes | Yes | Yes | Yes |
 | **Link navigation** | Yes | Yes | Yes | Yes |
-| **Image loading** | Yes (blitz-net, automatic) | Yes (manual fetch pipeline) | Yes (built-in) | Yes (built-in) |
-| **CSS `@import`** | Yes (blitz-net) | Yes (recursive fetch + cache) | Yes (built-in) | Yes (built-in) |
+| **Image loading** | Yes (automatic) | Yes (manual fetch pipeline) | Yes (built-in) | Yes (built-in) |
+| **CSS `@import`** | Yes (automatic) | Yes (recursive fetch + cache) | Yes (built-in) | Yes (built-in) |
 | **Scrolling** | Yes | Yes | Yes (engine-managed, cursor-targeted) | Yes (engine-managed) |
 | **Rendering path** | Direct GPU (Vello on iced's wgpu device) | iced image Handle | iced shader widget (CPU pixels uploaded) | iced shader widget (CPU pixels uploaded) |
 | **Incremental rendering** | No (experimental flag exists) | No | Yes | Yes |

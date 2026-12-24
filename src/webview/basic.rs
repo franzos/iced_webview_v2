@@ -165,7 +165,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     ///
     /// Turning it off stops new requests at once. Requests already running aren't cancelled:
     /// their images still show unless the page is refreshed, and a page that is being fetched
-    /// still gets its stylesheets. Images that have loaded stay until [`Action::Refresh`].
+    /// may still get its stylesheets. Images that have loaded stay until [`Action::Refresh`].
     ///
     /// Turning it on applies to pages that start loading afterwards. Use [`Action::Refresh`] to
     /// apply it to the current page.

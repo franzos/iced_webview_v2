@@ -145,7 +145,71 @@ const CASES: &[Case] = &[
             ));
         },
     },
+    #[cfg(all(feature = "blitz", target_os = "linux"))]
+    Case {
+        name: "blitz src file",
+        fixed: true,
+        run: || {
+            assert_unread(|file| {
+                format!(
+                    "<link rel=stylesheet href='{file}'><link rel=icon href='{file}'>\
+                     <style>@import '{file}'; @font-face{{font-family:f;src:url('{file}')}}\
+                     p{{font-family:f;background:url('{file}')}}</style>\
+                     <img src='{file}'><img srcset='{file} 1x'><video poster='{file}'></video>\
+                     <object data='{file}'></object><embed src='{file}'>\
+                     <input type=image src='{file}'><p>x"
+                )
+            });
+        },
+    },
+    #[cfg(all(feature = "blitz", target_os = "linux"))]
+    Case {
+        name: "blitz iframe file",
+        fixed: true,
+        run: || assert_unread(|file| format!("<iframe src='{file}'></iframe><p>x")),
+    },
+    // usvg can open files by itself, by URL or path.
+    #[cfg(all(feature = "blitz", target_os = "linux"))]
+    Case {
+        name: "blitz svg image file",
+        fixed: true,
+        run: || {
+            assert_unread(|file| {
+                let path = file.trim_start_matches("file://");
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>\
+                     <image href='{file}' width='9' height='9'/>\
+                     <image href='{path}' width='9' height='9'/><use href='{file}'/></svg>"
+                );
+                format!("{svg}<img src=\"data:image/svg+xml,{svg}\"><p>x")
+            });
+        },
+    },
 ];
+
+/// Renders a page that gets the URL of a pipe, which is empty afterwards if anything read it.
+#[cfg(all(feature = "blitz", target_os = "linux"))]
+fn assert_unread(html: fn(&str) -> String) {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"content").unwrap();
+    drop(writer);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let file = format!("file:///proc/self/fd/{}", reader.as_raw_fd());
+    let (mut engine, _) = render::<iced_webview::Blitz>(&html(&file), 1.0);
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(50));
+        engine.update();
+        engine.render();
+    }
+    let mut left = String::new();
+    reader.read_to_string(&mut left).unwrap();
+    assert_eq!(left, "content", "the page read a local file");
+}
 
 /// Blitz has no content height, so this looks for the text that every case ends with.
 #[cfg(feature = "blitz")]

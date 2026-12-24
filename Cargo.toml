@@ -28,10 +28,10 @@ blitz = [
     "dep:blitz-html",
     "dep:blitz-paint",
     "dep:blitz-traits",
-    "dep:blitz-net",
     "dep:anyrender_vello",
     "dep:vello",
     "dep:cursor-icon",
+    "dep:data-url",
     "dep:keyboard-types",
     "dep:reqwest",
     "dep:encoding_rs",
@@ -57,10 +57,10 @@ blitz-dom = { version = "=0.3.0-beta.7", optional = true }
 blitz-html = { version = "=0.3.0-beta.7", optional = true }
 blitz-paint = { version = "=0.3.0-beta.7", optional = true }
 blitz-traits = { version = "=0.3.0-beta.7", optional = true }
-blitz-net = { version = "=0.3.0-beta.7", optional = true }
 anyrender_vello = { version = "0.17", optional = true }
 vello = { version = "0.12", default-features = false, features = ["wgpu"], optional = true }
 cursor-icon = { version = "1", optional = true }
+data-url = { version = "0.3", optional = true }
 keyboard-types = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
 

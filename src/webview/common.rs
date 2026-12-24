@@ -230,6 +230,7 @@ where
         load.restart(load.remote);
         load.pending = Some(url.clone());
         load.pending_remote = remote;
+        engine.page_requested(view_id);
         let epoch = load.epoch;
         let mapper = mapper.clone();
         return Task::perform(
