@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
 use iced::Size;
-use iced_webview::{Engine, PageType};
+use iced_webview::{Engine, PageType, ViewId};
 
 const PARALLEL: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -81,21 +81,29 @@ const CASES: &[Case] = &[
     #[cfg(feature = "litehtml")]
     Case {
         name: "litehtml height 9999999 2.0",
-        fixed: false,
+        fixed: true,
         run: || {
-            let html = "<div style=\"height:9999999px\">x</div>";
-            assert_height(litehtml(html, 2.0), 1080.0, 32_768.0);
+            let html = "<div style=\"height:9999999px;background:#eee\">x</div>";
+            let (mut engine, id) = render::<iced_webview::Litehtml>(html, 2.0);
+            engine.get_view(id).as_handle();
+            engine.refresh(id);
+            engine.render();
+            engine.get_view(id).as_handle();
+            assert_height(engine.get_content_height(id), 8000.0, 9000.0);
             assert_peak(600);
+            let after = anon_kb() / 1024;
+            assert!(after <= 320, "{after} MB after rendering");
         },
     },
-    // With transparent huge pages the kernel keeps more of the frame resident, 500 to 700 MB.
+    // 220 MB for the document and up to 480 MB for two copies of the frame. How much of the
+    // empty parts is resident depends on transparent huge pages.
     #[cfg(feature = "litehtml")]
     Case {
         name: "litehtml p 50000",
         fixed: true,
         run: || {
             assert_height(litehtml(&"<p>x".repeat(50_000), 1.0), 1080.0, 32_768.0);
-            assert_peak(900);
+            assert_peak(750);
         },
     },
 ];
@@ -106,12 +114,17 @@ fn litehtml(html: &str, scale: f32) -> f32 {
 }
 
 fn content_height<E: Engine + Default>(html: &str, scale: f32) -> f32 {
+    let (engine, id) = render::<E>(html, scale);
+    engine.get_content_height(id)
+}
+
+fn render<E: Engine + Default>(html: &str, scale: f32) -> (E, ViewId) {
     let mut engine = E::default();
     engine.set_scale_factor(scale);
     let id = engine.new_view(Size::new(1920, 1080), Some(PageType::Html(html.into())));
     engine.update();
     engine.render();
-    engine.get_content_height(id)
+    (engine, id)
 }
 
 fn assert_height(height: f32, min: f32, max: f32) {

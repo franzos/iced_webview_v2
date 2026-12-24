@@ -23,6 +23,9 @@ use litehtml::{
 /// drive multi-gigabyte allocations via huge layout heights.
 const MAX_RENDER_HEIGHT_PX: u32 = 32_768;
 
+/// Cap for the pixel buffer in physical pixels, four bytes each.
+const MAX_FRAME_BYTES: u32 = 256 << 20;
+
 /// Browsers apply the overflow of these two to the window, which the widget scrolls.
 const USER_CSS: &str = "html, body { overflow: visible !important }";
 
@@ -249,6 +252,8 @@ struct LitehtmlView {
     selection_rects: Vec<[f32; 4]>,
     scroll_y: f32,
     content_height: f32,
+    /// The warning about a page that is cut is logged once per page.
+    cut_logged: bool,
     size: Size<u32>,
     drag_origin: Option<(f32, f32)>,
     drag_active: bool,
@@ -299,6 +304,17 @@ impl Default for Litehtml {
     }
 }
 
+/// The length of a side of the pixel buffer, rounded like in `PixbufContainer`.
+fn physical(side: u32, scale: f32) -> u32 {
+    ((side as f32 * scale).ceil() as u32).max(1)
+}
+
+/// The height in logical pixels at which a page of this width is cut.
+fn max_render_height(width: u32, scale: f32) -> u32 {
+    let rows = MAX_FRAME_BYTES / 4 / physical(width, scale);
+    ((f64::from(rows) / f64::from(scale)) as u32).clamp(1, MAX_RENDER_HEIGHT_PX)
+}
+
 /// Lay out the view's HTML from scratch, with the images that arrived since the last time.
 fn rebuild_document(view: &mut LitehtmlView) {
     view.doc_state = None;
@@ -333,6 +349,7 @@ fn rebuild_document(view: &mut LitehtmlView) {
     container.caption.clear();
 
     let measure = view.container().inner().text_measure_fn();
+    let max_height = max_render_height(w, view.container().inner().scale_factor()) as f32;
     // litehtml takes the HTML as a C string.
     let html = view.html.replace('\0', "\u{fffd}");
 
@@ -345,8 +362,13 @@ fn rebuild_document(view: &mut LitehtmlView) {
         }
         Ok(mut doc) => {
             let _ = doc.render(w as f32);
+            let height = doc.height();
+            if height > max_height && !view.cut_logged {
+                view.cut_logged = true;
+                log::warn!("litehtml: page is {height} px high, cut at {max_height} px");
+            }
             // Clamp so scrolling stays within the rendered buffer.
-            view.content_height = doc.height().min(MAX_RENDER_HEIGHT_PX as f32);
+            view.content_height = height.min(max_height);
             view.doc_state = Some(DocumentState {
                 doc,
                 measure: Box::new(measure),
@@ -364,10 +386,11 @@ fn rebuild_document(view: &mut LitehtmlView) {
 /// Resizes the pixel buffer to the full content height, which layout doesn't see.
 fn capture_frame(view: &mut LitehtmlView) {
     let w = view.size.width;
-    // Clamp: content height is attacker-influenced (hostile CSS), so cap the
-    // buffer size. `as u32` saturates, so huge/NaN heights are handled too.
-    let full_h = (view.content_height.ceil() as u32).clamp(1, MAX_RENDER_HEIGHT_PX);
+    // `rebuild_document` keeps the content height within `max_render_height`.
+    let full_h = (view.content_height.ceil() as u32).max(1);
 
+    // Frees the previous frame, or three of them exist below.
+    view.last_frame = ImageInfo::blank(1, 1);
     view.container_mut().inner_mut().resize(w, full_h);
 
     if let Some(ref mut ds) = view.doc_state {
@@ -380,9 +403,10 @@ fn capture_frame(view: &mut LitehtmlView) {
         ds.doc.draw(DrawContext(0), 0.0, 0.0, Some(clip));
     }
 
-    let phys_w = view.container().inner().width();
-    let phys_h = view.container().inner().height();
-    let mut pixels = view.container().inner().pixels().to_vec();
+    let inner = view.container_mut().inner_mut();
+    let (phys_w, phys_h) = (inner.width(), inner.height());
+    let mut pixels = inner.pixels().to_vec();
+    inner.resize(1, 1);
     unpremultiply_rgba(&mut pixels);
     view.last_frame = ImageInfo::new(pixels, PixelFormat::Rgba, phys_w, phys_h);
     view.needs_render = false;
@@ -439,9 +463,8 @@ fn render_view(view: &mut LitehtmlView) {
 
     if view.html.is_empty() {
         rebuild_document(view);
-        let phys_w = view.container().inner().width();
-        let phys_h = view.container().inner().height();
-        view.last_frame = ImageInfo::blank(phys_w, phys_h);
+        let scale = view.container().inner().scale_factor();
+        view.last_frame = ImageInfo::blank(physical(w, scale), physical(h, scale));
         view.needs_render = false;
         return;
     }
@@ -465,6 +488,9 @@ fn render_view(view: &mut LitehtmlView) {
 fn unpremultiply_rgba(pixels: &mut [u8]) {
     for chunk in pixels.as_chunks_mut::<4>().0 {
         let a = chunk[3] as u32;
+        if a == 255 {
+            continue;
+        }
         for c in &mut chunk[..3] {
             *c = (*c as u32 * 255 + a / 2)
                 .checked_div(a)
@@ -563,6 +589,7 @@ impl Engine for Litehtml {
             selection_rects: Vec::new(),
             scroll_y: 0.0,
             content_height: 0.0,
+            cut_logged: false,
             size,
             drag_origin: None,
             drag_active: false,
@@ -739,6 +766,7 @@ impl Engine for Litehtml {
                 view.selection_rects.clear();
 
                 view.html = html;
+                view.cut_logged = false;
                 view.scroll_y = 0.0;
                 view.needs_render = true;
             }
@@ -943,8 +971,9 @@ mod tests {
     }
 
     fn red_pixels(engine: &Litehtml, id: ViewId) -> usize {
-        let pixels = engine.get_view(id).pixels().data;
+        let pixels = engine.get_view(id).pixels();
         pixels
+            .data()
             .as_chunks::<4>()
             .0
             .iter()
@@ -1015,6 +1044,65 @@ mod tests {
             assert_eq!(engine.get_content_height(id), 5010.0, "{overflow}");
             assert_eq!(red_pixels(&engine, id), 800 * 10, "{overflow}");
         }
+    }
+
+    #[test]
+    fn frame_stays_within_the_caps() {
+        let bytes = |width, height, scale| {
+            u64::from(physical(width, scale)) * u64::from(physical(height, scale)) * 4
+        };
+        let limit = u64::from(MAX_FRAME_BYTES);
+        for scale in [0.5, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.625, 3.0, 4.0] {
+            for width in [1, 333, 800, 1279, 1920, 2560, 3840, 7680] {
+                let height = max_render_height(width, scale);
+                assert!(bytes(width, height, scale) <= limit, "{width} {scale}");
+                assert!(
+                    height == MAX_RENDER_HEIGHT_PX || bytes(width, height + 1, scale) > limit,
+                    "{width} {scale}: {height} is lower than needed"
+                );
+            }
+        }
+        assert_eq!(max_render_height(1920, 2.0), 8738);
+    }
+
+    #[test]
+    fn cut_page_scrolls_to_the_end_of_its_frame() {
+        let mut engine = Litehtml::default();
+        engine.set_scale_factor(2.0);
+        let page = PageType::Html("<body style='margin:0;height:99999px'>".into());
+        let id = engine.new_view(Size::new(1920, 1080), Some(page));
+        for (width, scale, height) in [(1920, 2.0, 8738), (100, 2.0, 32_768), (100, 1.5, 32_768)] {
+            engine.set_scale_factor(scale);
+            resize(&mut engine, id, width, 1080);
+            assert_eq!(engine.get_content_height(id), height as f32);
+            let frame = engine.get_view(id);
+            assert_eq!(frame.image_width(), physical(width, scale));
+            assert_eq!(frame.image_height(), physical(height, scale));
+            engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -1e9 });
+            assert_eq!(engine.get_scroll_y(id), height as f32 - 1080.0);
+        }
+    }
+
+    #[test]
+    fn frame_is_complete_after_an_image_arrives() {
+        let src = "https://a.example/red.png";
+        let (mut engine, id) = show(&format!(
+            "<body style='margin:0'><img src='{src}' style='display:block'>\
+             <div style='height:2000px'></div><div style='height:10px;background:#f00'>"
+        ));
+        assert_eq!(red_pixels(&engine, id), 800 * 10);
+        let png = decode_data_uri(RED_PNG).unwrap();
+        engine.load_image_from_bytes(id, src, &png, false);
+        engine.flush_staged_images(id, SIZE);
+        assert_eq!(engine.get_view(id).image_height(), 2040);
+        assert_eq!(red_pixels(&engine, id), 800 * 10 + 20 * 30);
+    }
+
+    #[test]
+    fn alpha_is_unpremultiplied() {
+        let mut pixels = [9, 8, 7, 255, 64, 128, 0, 128, 0, 0, 0, 0];
+        unpremultiply_rgba(&mut pixels);
+        assert_eq!(pixels, [9, 8, 7, 255, 128, 255, 0, 128, 0, 0, 0, 0]);
     }
 
     #[test]

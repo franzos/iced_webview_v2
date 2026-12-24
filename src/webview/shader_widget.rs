@@ -238,7 +238,7 @@ impl shader::Primitive for WebViewPrimitive {
         }
 
         let expected_len = 4 * self.width as usize * self.height as usize;
-        if self.pixels.data.len() == expected_len && self.width > 0 && self.height > 0 {
+        if self.pixels.data().len() == expected_len && self.width > 0 && self.height > 0 {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &pipeline.texture,
@@ -246,7 +246,7 @@ impl shader::Primitive for WebViewPrimitive {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &self.pixels.data,
+                self.pixels.data(),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(4 * self.width),
