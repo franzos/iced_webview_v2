@@ -211,8 +211,8 @@ fn cursor_to_interaction(cursor: Cursor) -> Interaction {
 /// matching hidpi factor — otherwise content is scaled twice on HiDPI displays.
 fn physical_size(size: Size<u32>, scale: f32) -> PhysicalSize<u32> {
     PhysicalSize::new(
-        (size.width as f32 * scale).round().max(1.0) as u32,
-        (size.height as f32 * scale).round().max(1.0) as u32,
+        (size.width as f32 * scale).ceil().max(1.0) as u32,
+        (size.height as f32 * scale).ceil().max(1.0) as u32,
     )
 }
 

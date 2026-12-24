@@ -18,7 +18,7 @@ pub struct GpuFrame {
 }
 
 /// Shared slot used by blitz to publish a freshly painted scene and by the
-/// shader pipeline to consume it. Single-producer/single-consumer.
+/// shader pipeline to read it. A scene stays until the next one replaces it.
 #[cfg(feature = "blitz")]
 pub type GpuFrameHandle = Arc<Mutex<Option<GpuFrame>>>;
 
@@ -207,7 +207,8 @@ pub trait Engine {
     }
 
     /// GPU-direct paint hook for blitz. When `Some`, the widget renders the
-    /// scene with iced's wgpu device and ignores `get_view().pixels()`.
+    /// scene with iced's wgpu device and ignores the pixels of `get_view()`.
+    /// Every new scene needs a new [`ImageInfo`] there, or it isn't rendered.
     #[cfg(feature = "blitz")]
     fn gpu_frame(&self, _id: ViewId) -> Option<GpuFrameHandle> {
         None

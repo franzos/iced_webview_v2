@@ -420,13 +420,16 @@ impl<A, F: Fn(ViewEvent) -> A> shader::Program<A> for ShaderProgram<'_, F> {
         &self,
         _state: &InputState,
         _cursor: mouse::Cursor,
-        _bounds: Rectangle,
+        bounds: Rectangle,
     ) -> WebViewPrimitive {
         WebViewPrimitive {
+            id: self.input.id,
             pixels: self.image.pixels(),
             width: self.image.image_width(),
             height: self.image.image_height(),
             scale_observer: Arc::clone(&self.input.scale_observer),
+            frame_width: bounds.width * self.input.scale,
+            origin: AtomicU32::new(0),
             #[cfg(feature = "blitz")]
             gpu_frame: self.gpu_frame.clone(),
         }

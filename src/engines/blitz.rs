@@ -59,6 +59,7 @@ struct BlitzView {
     url: String,
     title: String,
     cursor: Interaction,
+    /// Holds no pixels, see `render_view`.
     last_frame: ImageInfo,
     /// Scene published to the shader pipeline. Replaces the CPU pixel readback.
     gpu_frame: GpuFrameHandle,
@@ -135,6 +136,12 @@ fn new_net_provider() -> Arc<dyn NetProvider> {
     Provider::shared(None)
 }
 
+/// Rounded up, or a view at a fractional position lacks its last column.
+fn physical_size(size: Size<u32>, scale: f32) -> (u32, u32) {
+    let physical = |side: u32| (side as f32 * scale).ceil() as u32;
+    (physical(size.width), physical(size.height))
+}
+
 /// Parse HTML into a Blitz document with the given configuration.
 #[allow(clippy::too_many_arguments)]
 fn create_document(
@@ -147,8 +154,7 @@ fn create_document(
     scale: f32,
     color_scheme: ColorScheme,
 ) -> HtmlDocument {
-    let phys_w = (size.width as f32 * scale).round() as u32;
-    let phys_h = (size.height as f32 * scale).round() as u32;
+    let (phys_w, phys_h) = physical_size(size, scale);
 
     let config = DocumentConfig {
         base_url: if base_url.is_empty() {
@@ -171,44 +177,29 @@ fn create_document(
 /// Paint the visible viewport into a `vello::Scene` and publish it for the
 /// shader pipeline to rasterize on iced's wgpu device.
 fn render_view(view: &mut BlitzView) {
-    let w = view.size.width;
-    let h = view.size.height;
-
-    if w == 0 || h == 0 {
-        return;
-    }
-
-    let Some(doc) = view.document.as_mut() else {
-        view.needs_render = false;
-        return;
-    };
-
-    // Apply pending style/layout invalidation (e.g. :hover changes from
-    // recent pointer events) before painting. Without this, hover styles
-    // wouldn't appear until the next periodic resource resolve tick.
-    doc.resolve(0.0);
-
-    let scale = view.scale as f64;
-    let render_w = (w as f64 * scale).round() as u32;
-    let render_h = (h as f64 * scale).round() as u32;
-
-    if render_w == 0 || render_h == 0 {
-        view.needs_render = false;
+    view.needs_render = false;
+    let (width, height) = physical_size(view.size, view.scale);
+    if width == 0 || height == 0 {
         return;
     }
 
     let mut scene = vello::Scene::new();
-    {
+    if let Some(doc) = view.document.as_mut() {
+        // Apply pending style/layout invalidation (e.g. :hover changes from
+        // recent pointer events) before painting. Without this, hover styles
+        // wouldn't appear until the next periodic resource resolve tick.
+        doc.resolve(0.0);
         let mut painter = VelloScenePainter::new(&mut scene);
-        paint_scene(&mut painter, doc, scale, render_w, render_h, 0, 0);
+        paint_scene(&mut painter, doc, view.scale as f64, width, height, 0, 0);
     }
 
     *view.gpu_frame.lock().unwrap() = Some(GpuFrame {
         scene,
-        width: render_w,
-        height: render_h,
+        width,
+        height,
     });
-    view.needs_render = false;
+    // Its generation tells the shader pipeline that there is a new scene.
+    view.last_frame = ImageInfo::blank(1, 1);
 }
 
 /// How long to keep draining resources after goto(), giving sub-resources
@@ -336,7 +327,7 @@ impl Engine for Blitz {
             url,
             title,
             cursor: Interaction::Idle,
-            last_frame: ImageInfo::blank(w, h),
+            last_frame: ImageInfo::blank(1, 1),
             gpu_frame: Arc::new(Mutex::new(None)),
             needs_render: true,
             mouse_buttons: MouseEventButtons::None,
@@ -367,10 +358,8 @@ impl Engine for Blitz {
             view.size = size;
             if let Some(ref mut doc) = view.document {
                 let scale = view.scale;
-                let phys_w = (size.width as f32 * scale).round() as u32;
-                let phys_h = (size.height as f32 * scale).round() as u32;
                 let mut vp = doc.viewport_mut();
-                vp.window_size = (phys_w, phys_h);
+                vp.window_size = physical_size(size, scale);
                 drop(vp);
                 doc.resolve(0.0);
             }
@@ -386,10 +375,8 @@ impl Engine for Blitz {
         for view in self.views.values_mut() {
             view.scale = scale;
             if let Some(ref mut doc) = view.document {
-                let phys_w = (view.size.width as f32 * scale).round() as u32;
-                let phys_h = (view.size.height as f32 * scale).round() as u32;
                 let mut vp = doc.viewport_mut();
-                vp.window_size = (phys_w, phys_h);
+                vp.window_size = physical_size(view.size, scale);
                 vp.set_hidpi_scale(scale);
                 drop(vp);
                 doc.resolve(0.0);
@@ -807,5 +794,40 @@ fn iced_key_to_blitz_key(key: &keyboard::Key) -> Option<keyboard_types::Key> {
             Some(k)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_publishes_a_scene_with_a_new_generation() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut engine = Blitz::default();
+        let generation = |engine: &Blitz, id| engine.get_view(id).pixels().generation;
+        let size = |engine: &Blitz, id| {
+            let handle = engine.gpu_frame(id).unwrap();
+            let frame = handle.lock().unwrap();
+            frame.as_ref().map(|frame| (frame.width, frame.height))
+        };
+
+        // Without a document too, or the view would show nothing instead of white.
+        let id = engine.new_view(Size::new(33, 20), None);
+        assert_eq!(size(&engine, id), Some((33, 20)));
+        let empty = generation(&engine, id);
+        engine.request_render(id);
+        assert_eq!(generation(&engine, id), empty);
+
+        engine.goto(id, PageType::Html("<p>page</p>".to_string()));
+        engine.request_render(id);
+        let page = generation(&engine, id);
+        assert_ne!(page, empty);
+
+        engine.set_scale_factor(1.25);
+        engine.request_render(id);
+        assert_ne!(generation(&engine, id), page);
+        assert_eq!(size(&engine, id), Some((42, 25)));
     }
 }
