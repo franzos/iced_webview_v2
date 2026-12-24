@@ -13,6 +13,7 @@ use crate::ImageInfo;
 pub(super) struct Fake {
     views: BTreeMap<ViewId, FakeView>,
     native_urls: bool,
+    remote_off: bool,
     frame: ImageInfo,
 }
 
@@ -117,6 +118,7 @@ impl Engine for Fake {
         true
     }
     fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
+        let remote_off = self.remote_off;
         let views = self.views.iter_mut();
         views
             .flat_map(|(&id, view)| {
@@ -125,7 +127,15 @@ impl Engine for Fake {
                     .into_iter()
                     .map(move |src| (id, src, String::new(), false))
             })
+            .filter(|_| !remote_off)
             .collect()
+    }
+    fn set_remote_content(&mut self, enabled: bool) -> bool {
+        self.remote_off = !enabled;
+        true
+    }
+    fn prefetches_css(&self) -> bool {
+        !self.remote_off
     }
     fn set_css_cache(&mut self, id: ViewId, cache: HashMap<String, String>) {
         self.view(id).css = cache;
@@ -166,6 +176,7 @@ trait Webview: Sized {
     fn press_key(&mut self, id: ViewId);
     fn resize(&mut self, size: Size<u32>);
     fn scale(&mut self, factor: f32);
+    fn set_remote(&mut self, enabled: bool);
     fn tick(&mut self) -> Task;
     fn page_arrives(&mut self, id: ViewId, url: &str, result: FetchHtmlResult, epoch: u64);
     fn image_arrives(&mut self, id: ViewId, src: &str, result: Result<Vec<u8>, String>, epoch: u64);
@@ -272,6 +283,9 @@ impl Webview for Basic {
     fn scale(&mut self, factor: f32) {
         let _ = self.update(basic::Action::SetScaleFactor(factor));
     }
+    fn set_remote(&mut self, enabled: bool) {
+        assert!(self.set_remote_content(enabled));
+    }
     fn tick(&mut self) -> Task {
         self.update(basic::Action::Update)
     }
@@ -353,6 +367,9 @@ impl Webview for Advanced {
     fn scale(&mut self, factor: f32) {
         let _ = self.update(advanced::Action::SetScaleFactor(factor));
     }
+    fn set_remote(&mut self, enabled: bool) {
+        assert!(self.set_remote_content(enabled));
+    }
     fn tick(&mut self) -> Task {
         self.update(advanced::Action::UpdateAll)
     }
@@ -410,6 +427,9 @@ on_both! {
     link_on_the_same_page_scrolls
     fragment_is_scrolled_to
     without_a_mapper_images_are_dropped
+    remote_content_off_stops_images_at_once
+    remote_content_on_needs_a_new_load
+    remote_content_on_spares_the_page_being_left
     session_without_a_tick
 }
 
@@ -711,6 +731,50 @@ fn without_a_mapper_images_are_dropped<W: Webview>() {
     assert_eq!(webview.find_images(id, 1), 0);
     assert!(webview.view(id).wanted.is_empty());
     assert_eq!(webview.load(id).inflight, 0);
+}
+
+fn remote_content_off_stops_images_at_once<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = showing_a(&mut webview);
+    let background = webview.create(html("page"));
+    webview.view(id).wanted.push("found before".into());
+    webview.set_remote(false);
+    assert_eq!(webview.find_images(id, 1), 0);
+    assert_eq!(webview.find_images(background, 1), 0);
+}
+
+fn remote_content_on_needs_a_new_load<W: Webview>() {
+    let mut webview = mapped::<W>();
+    webview.set_remote(false);
+    let mail = webview.create(html("mail <img>"));
+    let url = webview.create(PageType::Url(A.into()));
+    webview.set_remote(true);
+    // The page was requested while it was off, and arrives after.
+    let epoch = webview.epoch(url);
+    webview.page(url, A, "page a", epoch);
+    let other = webview.create(html("other"));
+    assert_eq!(webview.find_images(mail, 1), 0);
+    assert_eq!(webview.find_images(url, 1), 0);
+    assert_eq!(webview.find_images(other, 1), 1);
+
+    let _ = webview.refresh(mail);
+    assert_eq!(webview.find_images(mail, 1), 1);
+    let _ = webview.refresh(url);
+    let epoch = webview.epoch(url);
+    webview.page(url, A, "page a", epoch);
+    assert_eq!(webview.find_images(url, 1), 1);
+}
+
+fn remote_content_on_spares_the_page_being_left<W: Webview>() {
+    let mut webview = mapped::<W>();
+    webview.set_remote(false);
+    let id = webview.create(html("mail <img>"));
+    webview.set_remote(true);
+    let _ = webview.go_to(id, A);
+    assert_eq!(webview.find_images(id, 1), 0);
+    let epoch = webview.epoch(id);
+    webview.page(id, A, "page a", epoch);
+    assert_eq!(webview.find_images(id, 1), 1);
 }
 
 fn session_without_a_tick<W: Webview>() {

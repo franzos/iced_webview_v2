@@ -293,6 +293,7 @@ impl Drop for LitehtmlView {
 pub struct Litehtml {
     views: ViewManager<LitehtmlView>,
     scale_factor: f32,
+    remote_content: bool,
 }
 
 impl Default for Litehtml {
@@ -300,6 +301,7 @@ impl Default for Litehtml {
         Self {
             views: ViewManager::default(),
             scale_factor: 1.0,
+            remote_content: true,
         }
     }
 }
@@ -875,7 +877,19 @@ impl Engine for Litehtml {
                 result.push((id, src, baseurl, redraw_on_ready));
             }
         }
+        if !self.remote_content {
+            result.clear();
+        }
         result
+    }
+
+    fn set_remote_content(&mut self, enabled: bool) -> bool {
+        self.remote_content = enabled;
+        true
+    }
+
+    fn prefetches_css(&self) -> bool {
+        self.remote_content
     }
 
     fn load_image_from_bytes(
@@ -1014,6 +1028,47 @@ mod tests {
         engine.refresh(id);
         engine.request_render(id);
         assert_eq!(engine.take_pending_images().len(), 1);
+    }
+
+    #[test]
+    fn remote_content_off() {
+        let remote = "https://a.example/red.png";
+        let other = "https://a.example/other.png";
+        let page = format!(
+            "<style>body{{margin:0}} img{{display:block}} a{{display:block;height:50px}}\
+             a:hover{{background:url({other})}} @media (max-width:700px){{p{{background:url({other})}}}}\
+             </style><img src='{remote}'><img src='{RED_PNG}'><a href=x>x</a><p>x"
+        );
+        let data_only = 20 * 30;
+        let (mut engine, id) = show(&page);
+        assert!(engine.prefetches_css());
+        assert_eq!(engine.take_pending_images().len(), 1);
+        let png = decode_data_uri(RED_PNG).unwrap();
+        engine.load_image_from_bytes(id, remote, &png, false);
+        engine.flush_staged_images(id, SIZE);
+        assert_eq!(red_pixels(&engine, id), 2 * data_only);
+
+        assert!(engine.set_remote_content(false));
+        assert!(!engine.prefetches_css());
+        engine.load_image_from_bytes(id, remote, &png, false);
+        engine.refresh(id);
+        engine.request_render(id);
+        assert_eq!(red_pixels(&engine, id), data_only);
+        click(&mut engine, id, 5.0, 40.0);
+        resize(&mut engine, id, 600, 600);
+        engine.set_scale_factor(2.0);
+        engine.request_render(id);
+        engine.new_view(SIZE, Some(PageType::Html(page)));
+        assert!(engine.take_pending_images().is_empty());
+
+        assert!(engine.set_remote_content(true));
+        assert!(engine.take_pending_images().is_empty());
+        engine.refresh(id);
+        engine.request_render(id);
+        let pending = engine.take_pending_images();
+        let mut pending: Vec<_> = pending.iter().map(|(_, src, ..)| src.as_str()).collect();
+        pending.sort();
+        assert_eq!(pending, [other, remote]);
     }
 
     #[test]

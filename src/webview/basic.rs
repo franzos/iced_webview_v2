@@ -162,6 +162,24 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         self.engine.set_scale_factor(scale);
     }
 
+    /// Turn loading of remote images, stylesheets and other resources on or off, for all views.
+    /// It's on by default. `data:` images always show.
+    ///
+    /// Returns whether the engine enforces it. If it returns `false`, as with CEF, remote
+    /// content loads either way.
+    ///
+    /// Turning it off stops new requests at once. Requests already running aren't cancelled:
+    /// their images still show unless the page is refreshed, and a page that is being fetched
+    /// still gets its stylesheets. Images that have loaded stay until [`Action::Refresh`].
+    ///
+    /// Turning it on applies to pages that start loading afterwards. Use [`Action::Refresh`] to
+    /// apply it to the current page.
+    ///
+    /// The page itself is always fetched, redirects included, and so are links the user follows.
+    pub fn set_remote_content(&mut self, enabled: bool) -> bool {
+        self.engine.set_remote_content(enabled)
+    }
+
     fn query_scale_factor(&self) -> Task<Message> {
         common::query_scale_factor(&self.action_mapper, Action::SetScaleFactor)
     }

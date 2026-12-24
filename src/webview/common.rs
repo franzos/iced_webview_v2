@@ -50,12 +50,16 @@ pub(crate) struct Load {
     staged_since: Option<Instant>,
     /// The page being fetched.
     pending: Option<String>,
+    /// Whether remote content was on when the page being fetched was requested.
+    pending_remote: bool,
+    /// The same for the page shown.
+    remote: bool,
 }
 
 pub(crate) type Loads = HashMap<ViewId, Load>;
 
 impl Load {
-    fn new(epoch: u64) -> Self {
+    fn new(epoch: u64, remote: bool) -> Self {
         Self {
             epoch,
             inflight: 0,
@@ -63,11 +67,13 @@ impl Load {
             budget: Arc::new(AtomicUsize::new(MAX_IMAGE_BYTES)),
             staged_since: None,
             pending: None,
+            pending_remote: remote,
+            remote,
         }
     }
 
-    fn restart(&mut self) {
-        *self = Self::new(self.epoch + 1);
+    fn restart(&mut self, remote: bool) {
+        *self = Self::new(self.epoch + 1, remote);
     }
 }
 
@@ -164,13 +170,13 @@ where
     match page {
         PageType::Url(url) if !engine.handles_urls() => {
             let id = engine.new_view(size, None);
-            loads.insert(id, Load::new(0));
+            loads.insert(id, Load::new(0, engine.prefetches_css()));
             let task = navigate(engine, loads, id, url, mapper, make_action);
             (id, task)
         }
         page => {
             let id = engine.new_view(size, Some(page));
-            loads.insert(id, Load::new(0));
+            loads.insert(id, Load::new(0, engine.prefetches_css()));
             (id, Task::none())
         }
     }
@@ -194,20 +200,22 @@ where
     let Some(load) = loads.get_mut(&view_id) else {
         return Task::none();
     };
+    let remote = engine.prefetches_css();
     if engine.handles_urls() {
-        load.restart();
+        load.restart(remote);
         engine.goto(view_id, PageType::Url(url));
         return Task::none();
     }
 
     #[cfg(any(feature = "litehtml", feature = "blitz"))]
     if let Some(mapper) = mapper {
-        load.restart();
+        load.restart(load.remote);
         load.pending = Some(url.clone());
+        load.pending_remote = remote;
         let epoch = load.epoch;
         let mapper = mapper.clone();
         return Task::perform(
-            crate::fetch::fetch_html(url, engine.prefetches_css()),
+            crate::fetch::fetch_html(url, remote),
             move |(url, result)| mapper(make_action(view_id, url, result, epoch)),
         );
     }
@@ -243,7 +251,7 @@ where
     if let Some(url) = url {
         return navigate(engine, loads, view_id, url, mapper, make_action);
     }
-    load.restart();
+    load.restart(engine.prefetches_css());
     engine.refresh(view_id);
     Task::none()
 }
@@ -262,7 +270,7 @@ pub(crate) fn commit<E: Engine>(
         return false;
     };
     // The old page can request images until here, and they must not reach the new one.
-    load.restart();
+    load.restart(load.pending_remote);
 
     let (html, css_cache) = result.unwrap_or_else(|e| {
         let html = format!(
@@ -285,7 +293,8 @@ pub(crate) fn commit<E: Engine>(
     true
 }
 
-/// Fetch the images found during layout. Without a mapper they are dropped.
+/// Fetch the images found during layout. They are dropped without a mapper, or if remote content
+/// was off when the page started loading.
 #[cfg(any(feature = "litehtml", feature = "blitz"))]
 pub(crate) fn dispatch_images<E, A, Message>(
     engine: &mut E,
@@ -304,7 +313,7 @@ where
     };
     let mut tasks = Vec::new();
     for (view_id, src, baseurl, redraw_on_ready) in pending {
-        let Some(load) = loads.get_mut(&view_id) else {
+        let Some(load) = loads.get_mut(&view_id).filter(|load| load.remote) else {
             continue;
         };
         // Resolve against the baseurl context (e.g. stylesheet URL),

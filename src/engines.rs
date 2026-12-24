@@ -168,8 +168,16 @@ pub trait Engine {
     /// resolve stylesheets without network access during parsing.
     fn set_css_cache(&mut self, _id: ViewId, _cache: HashMap<String, String>) {}
 
-    /// Whether the webview layer fetches a page's stylesheets for `set_css_cache`.
-    /// Engines that fetch them on their own return `false`.
+    /// Turn loading of remote images, stylesheets and other resources of a page on or off.
+    /// Returns whether the engine enforces it.
+    ///
+    /// Once it's off, `take_pending_images` returns nothing.
+    fn set_remote_content(&mut self, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Whether the webview layer fetches a page's stylesheets and images. `false` for engines
+    /// that fetch them on their own, and while remote content is off.
     #[doc(hidden)]
     fn prefetches_css(&self) -> bool {
         true
