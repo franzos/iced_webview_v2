@@ -683,6 +683,36 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "litehtml")]
+    #[test]
+    fn litehtml_finds_stylesheets_below_a_base_href() {
+        use crate::{Engine, PageType};
+
+        let server = serve(|path, head, stream| {
+            let host = head.lines().find_map(|line| line.strip_prefix("host: "));
+            let base = match path {
+                "/dir/relative" => "../x/".to_string(),
+                "/dir/absolute" => format!("http://{}/x/", host.unwrap()),
+                "/x/a.css" => return send(stream, "200 OK", "", "@import 'sub/b.css';"),
+                "/x/sub/b.css" => return send(stream, "200 OK", "", "p{height:700px}"),
+                _ => return send(stream, "404 Not Found", "", ""),
+            };
+            let html = format!("<base href='{base}'><link rel=stylesheet href=a.css><p>");
+            send(stream, "200 OK", "", &html);
+        });
+        for path in ["dir/relative", "dir/absolute"] {
+            let (url, html, css) = load(&server.join(path).unwrap(), soon()).unwrap();
+            assert_eq!(css.len(), 2, "{path}");
+            let mut engine = crate::Litehtml::default();
+            let id = engine.new_view(iced::Size::new(800, 600), None);
+            engine.goto(id, PageType::Url(url.into()));
+            engine.set_css_cache(id, css);
+            engine.goto(id, PageType::Html(html));
+            engine.request_render(id);
+            assert!(engine.get_content_height(id) >= 700.0, "{path}");
+        }
+    }
+
     #[test]
     fn credentials_stay_on_the_same_origin() {
         let other = serve(|_, _, stream| send(stream, "200 OK", "", "<p>x"));

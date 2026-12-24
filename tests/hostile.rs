@@ -36,7 +36,7 @@ const CASES: &[Case] = &[
     #[cfg(feature = "litehtml")]
     Case {
         name: "litehtml fullheight",
-        fixed: false,
+        fixed: true,
         run: || {
             let html = "<style>html,body{height:100%}</style><p>x";
             assert_height(litehtml(html, 1.0), 1080.0, 1150.0);
@@ -46,7 +46,7 @@ const CASES: &[Case] = &[
     #[cfg(feature = "litehtml")]
     Case {
         name: "litehtml nul",
-        fixed: false,
+        fixed: true,
         run: || assert_height(litehtml("<p>a\0b", 1.0), 1.0, 1080.0),
     },
     #[cfg(feature = "litehtml")]
@@ -56,6 +56,25 @@ const CASES: &[Case] = &[
         run: || {
             let html = format!("<p>x</p>{}", "<div>".repeat(100_000));
             assert_height(litehtml(&html, 1.0), 1.0, 1080.0);
+        },
+    },
+    // litehtml asks for a background once per element.
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml broken data image",
+        fixed: true,
+        run: || {
+            // A 4096x4096 PNG that is cut off just before its end.
+            let head =
+                "iVBORw0KGgoAAAANSUhEUgAAEAAAABAAAQAAAADa2Bm6AAAH40lEQVR42u3BMQEAAADCoPVPbQo/o";
+            let png = format!("{head}{}BZeRY7", "A".repeat(2669));
+            let style =
+                format!("<style>p{{background:url('data:image/png;base64,{png}')}}</style>");
+            assert_height(
+                litehtml(&(style + &"<p>x".repeat(10_000)), 1.0),
+                1080.0,
+                1e6,
+            );
         },
     },
     // Two copies of a 256 MiB frame exist while it is captured.

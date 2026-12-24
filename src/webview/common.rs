@@ -83,6 +83,10 @@ pub(crate) enum AnchorTarget {
 /// Non-http(s) schemes, same-page links without a fragment, and
 /// unresolvable hrefs (logged) yield `None`.
 pub(crate) fn resolve_anchor_click(href: &str, current_url: &str) -> Option<AnchorTarget> {
+    // `about:blank`, the URL of a page without one, can't be navigated to.
+    if let Some(fragment) = href.strip_prefix('#') {
+        return Some(AnchorTarget::Fragment(fragment.to_string()));
+    }
     let base = Url::parse(current_url).ok();
     match Url::parse(href).or_else(|_| {
         base.as_ref()

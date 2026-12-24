@@ -1,14 +1,16 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
-use url::Url;
+use percent_encoding::percent_decode_str;
 
 use super::{Engine, PageType, PixelFormat, ViewId, ViewManager};
+use crate::util::resolve_url;
 use crate::ImageInfo;
 
+use litehtml::html::decode_data_uri;
 use litehtml::pixbuf::PixbufContainer;
 use litehtml::selection::Selection;
 use litehtml::{
@@ -21,27 +23,39 @@ use litehtml::{
 /// drive multi-gigabyte allocations via huge layout heights.
 const MAX_RENDER_HEIGHT_PX: u32 = 32_768;
 
+/// Browsers apply the overflow of these two to the window, which the widget scrolls.
+const USER_CSS: &str = "html, body { overflow: visible !important }";
+
 /// Wrapper around `PixbufContainer` that handles CSS import resolution
 /// and image baseurl tracking, mirroring litehtml-rs's `BrowseContainer`.
 struct WebviewContainer {
     inner: PixbufContainer,
+    /// The view's size, which the page is laid out against. The pixmap has the content's height.
+    viewport: Size<u32>,
+    /// What relative URLs resolve against: the page URL, or the page's first `<base href>`.
     base_url: String,
+    has_base: bool,
     caption: String,
     css_cache: RefCell<HashMap<String, String>>,
     /// Maps raw image src → baseurl passed by litehtml, so image fetches
     /// can resolve relative URLs against the correct context (stylesheet
     /// URL, not the page URL).
     image_baseurls: RefCell<HashMap<String, String>>,
+    /// `data:` images that were decoded, or failed to. litehtml asks again for every element.
+    data_images: HashSet<String>,
 }
 
 impl WebviewContainer {
     fn new(width: u32, height: u32, scale: f32) -> Self {
         Self {
             inner: PixbufContainer::new_with_scale(width, height, scale),
+            viewport: Size::new(width, height),
             base_url: String::new(),
+            has_base: false,
             caption: String::new(),
             css_cache: RefCell::new(HashMap::new()),
             image_baseurls: RefCell::new(HashMap::new()),
+            data_images: HashSet::new(),
         }
     }
 
@@ -57,27 +71,10 @@ impl WebviewContainer {
         *self.css_cache.borrow_mut() = cache;
     }
 
-    /// Resolve a URL against a given base, falling back to self.base_url.
-    fn resolve_against(&self, href: &str, baseurl: &str) -> Option<Url> {
-        // Already absolute
-        if let Ok(u) = Url::parse(href) {
-            return Some(u);
-        }
-        // Resolve against the provided base context (e.g. stylesheet URL)
-        if !baseurl.is_empty() {
-            if let Ok(base) = Url::parse(baseurl) {
-                if let Ok(u) = base.join(href) {
-                    return Some(u);
-                }
-            }
-        }
-        // Fall back to page base URL
-        if !self.base_url.is_empty() {
-            if let Ok(base) = Url::parse(&self.base_url) {
-                return base.join(href).ok();
-            }
-        }
-        None
+    fn forget_images(&mut self) {
+        self.inner.clear_pending_images();
+        self.image_baseurls.borrow_mut().clear();
+        self.data_images.clear();
     }
 }
 
@@ -106,6 +103,14 @@ impl DocumentContainer for WebviewContainer {
         self.inner.draw_list_marker(hdc, marker);
     }
     fn load_image(&mut self, src: &str, baseurl: &str, redraw_on_ready: bool) {
+        if self.data_images.contains(src) {
+            return;
+        }
+        if let Some(bytes) = decode_data_uri(src) {
+            self.data_images.insert(src.to_string());
+            self.inner.load_image_data(src, &bytes);
+            return;
+        }
         // Store the baseurl context so image fetches can resolve correctly
         if !baseurl.is_empty() {
             self.image_baseurls
@@ -161,9 +166,13 @@ impl DocumentContainer for WebviewContainer {
         self.inner.set_caption(caption);
     }
     fn set_base_url(&mut self, base_url: &str) {
-        // Update our stored base URL for resolve_against fallback
-        self.base_url = base_url.to_string();
-        self.inner.set_base_url(base_url);
+        if self.has_base || base_url.is_empty() {
+            return;
+        }
+        self.has_base = true;
+        if let Ok(url) = resolve_url(base_url, "", &self.base_url) {
+            self.base_url = url.into();
+        }
     }
     fn on_anchor_click(&mut self, url: &str) {
         self.inner.on_anchor_click(url);
@@ -176,9 +185,8 @@ impl DocumentContainer for WebviewContainer {
     }
     fn import_css(&self, url: &str, baseurl: &str) -> (String, Option<String>) {
         // Resolve against the baseurl parameter (stylesheet context)
-        let resolved = match self.resolve_against(url, baseurl) {
-            Some(u) => u,
-            None => return (String::new(), None),
+        let Ok(resolved) = resolve_url(url, baseurl, &self.base_url) else {
+            return (String::new(), None);
         };
         let key = resolved.to_string();
         if let Some(cached) = self.css_cache.borrow().get(&key) {
@@ -194,25 +202,28 @@ impl DocumentContainer for WebviewContainer {
         self.inner.del_clip();
     }
     fn get_viewport(&self) -> Position {
-        self.inner.get_viewport()
+        Position {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport.width as f32,
+            height: self.viewport.height as f32,
+        }
     }
     fn get_media_features(&self) -> MediaFeatures {
-        self.inner.get_media_features()
+        let Position { width, height, .. } = self.get_viewport();
+        MediaFeatures {
+            width,
+            height,
+            device_width: width,
+            device_height: height,
+            ..self.inner.get_media_features()
+        }
     }
 }
 
-/// Persistent document and selection state for a view.
-///
-/// # Safety
-///
-/// The `doc` field borrows the `WebviewContainer` owned by the parent
-/// `LitehtmlView`, via `container_ptr`. `doc_state` is declared before
-/// `_container` so it drops first, and is set to `None` before the container
-/// is resized destructively or dropped. While a document exists, every
-/// container access goes through `container_ptr` (see
-/// `LitehtmlView::container`), never through a fresh `Box`-derived reference.
 type MeasureFn = Box<dyn Fn(&str, FontHandle) -> f32>;
 
+/// Document and selection state of a view. `doc` borrows the view's container.
 struct DocumentState {
     doc: Document<'static>,
     measure: MeasureFn,
@@ -220,11 +231,8 @@ struct DocumentState {
 }
 
 struct LitehtmlView {
-    // IMPORTANT: doc_state must be declared before _container so it drops first.
     doc_state: Option<DocumentState>,
-    /// Owns the container allocation; never accessed directly after
-    /// construction. All access goes through `container_ptr`.
-    _container: Box<WebviewContainer>,
+    /// From `Box::into_raw`, freed in `drop`.
     container_ptr: *mut WebviewContainer,
     html: String,
     url: String,
@@ -247,24 +255,29 @@ struct LitehtmlView {
 }
 
 impl LitehtmlView {
-    // SAFETY invariant for both accessors and for the `&'static mut` handed to
-    // `Document::from_html` in `rebuild_document`:
-    //   - `container_ptr` points into the heap allocation owned by
-    //     `_container`, created once at construction; moving `LitehtmlView`
-    //     moves the Box value but not the allocation, so it stays valid.
-    //   - All container access while a `Document` exists derives from this
-    //     one raw pointer, never from `_container`, so no fresh Box-derived
-    //     unique reference invalidates the document's borrow.
-    //   - Everything is single-threaded, and the engine never touches the
-    //     container while a document callback is on the stack, so no two
-    //     pointer-derived references are used simultaneously.
-    // Miri cannot verify this: litehtml is C++ FFI.
+    fn scroll_to(&mut self, y: f32) {
+        let max_scroll = (self.content_height - self.size.height as f32).max(0.0);
+        self.scroll_y = y.clamp(0.0, max_scroll);
+    }
+
+    // SAFETY: `container_ptr` is valid until `drop`. The aliasing rules are violated: a live
+    // document holds a `&mut` to the container, and `container_mut` creates a second one.
+    // Avoiding that takes a `Document` in litehtml-rs that owns its container.
     fn container(&self) -> &WebviewContainer {
         unsafe { &*self.container_ptr }
     }
 
     fn container_mut(&mut self) -> &mut WebviewContainer {
         unsafe { &mut *self.container_ptr }
+    }
+}
+
+impl Drop for LitehtmlView {
+    fn drop(&mut self) {
+        // Destroying the document calls into the container.
+        self.doc_state = None;
+        // SAFETY: from `Box::into_raw` in `new_view`, and the document is gone.
+        drop(unsafe { Box::from_raw(self.container_ptr) });
     }
 }
 
@@ -286,13 +299,14 @@ impl Default for Litehtml {
     }
 }
 
-/// Build a persistent Document for the view, storing it alongside its
-/// text-measurement closure and a fresh Selection.
-///
-/// Drops any existing document state first (releasing the container borrow),
-/// then resizes the container, creates a new Document, and renders the layout.
+/// Lay out the view's HTML from scratch, with the images that arrived since the last time.
 fn rebuild_document(view: &mut LitehtmlView) {
     view.doc_state = None;
+    view.title.clear();
+    view.content_height = 0.0;
+    view.selection_rects.clear();
+    view.drag_origin = None;
+    view.drag_active = false;
 
     // Flush any staged images while doc_state is None (safe — no Document
     // holds a borrow of the container).
@@ -311,87 +325,43 @@ fn rebuild_document(view: &mut LitehtmlView) {
         return;
     }
 
-    // Pass 1: use a tall viewport so CSS `100vh` doesn't cap content height.
-    let layout_h = h.max(10_000);
-    view.container_mut().inner_mut().resize(w, layout_h);
-    view.container_mut().caption.clear();
+    let page_url = view.url.clone();
+    let container = view.container_mut();
+    container.viewport = Size::new(w, h);
+    container.base_url = page_url;
+    container.has_base = false;
+    container.caption.clear();
 
-    // Capture the text measurement closure before borrowing the container
     let measure = view.container().inner().text_measure_fn();
+    // litehtml takes the HTML as a C string.
+    let html = view.html.replace('\0', "\u{fffd}");
 
-    // The litehtml Document<'a> is invariant over 'a and takes `&'a mut`, so
-    // safe self-referential crates (ouroboros, self_cell) can't express this;
-    // the lifetime is extended to 'static manually.
-    //
-    // SAFETY: see `LitehtmlView::container`. `doc_state` is None here, so no
-    // other document borrows the container, and this reference derives from
-    // `container_ptr` like all other container access.
-    let container_ref: &'static mut WebviewContainer = unsafe { &mut *view.container_ptr };
+    // SAFETY: `Drop` frees the container after the document. For aliasing see `container`.
+    let container: &'static mut WebviewContainer = unsafe { &mut *view.container_ptr };
 
-    match Document::from_html(&view.html, container_ref, None, None) {
+    match Document::from_html(&html, container, None, Some(USER_CSS)) {
         Err(e) => {
             log::warn!("litehtml: from_html failed: {e:?}");
         }
         Ok(mut doc) => {
             let _ = doc.render(w as f32);
-            let measured = doc.height();
-
-            // Pass 2: if content overflows the layout viewport, re-layout so
-            // `100vh` covers the full content and overflow clips don't cut it off.
-            if measured > layout_h as f32 {
-                let final_h = (measured.ceil() as u32).min(MAX_RENDER_HEIGHT_PX);
-
-                // Drop the document BEFORE resizing so its borrow of the
-                // container has ended.
-                drop(doc);
-
-                view.container_mut().inner_mut().resize(w, final_h);
-                let measure2 = view.container().inner().text_measure_fn();
-
-                // SAFETY: same invariant as pass 1 above; the pass-1 document
-                // was dropped.
-                let container_ref2: &'static mut WebviewContainer =
-                    unsafe { &mut *view.container_ptr };
-
-                match Document::from_html(&view.html, container_ref2, None, None) {
-                    Err(e) => {
-                        log::warn!("litehtml: from_html pass 2 failed: {e:?}");
-                    }
-                    Ok(mut doc2) => {
-                        let _ = doc2.render(w as f32);
-                        // Clamp so scrolling stays within the rendered buffer.
-                        view.content_height = doc2.height().min(MAX_RENDER_HEIGHT_PX as f32);
-
-                        let selection: Selection<'static> = Selection::new();
-                        view.doc_state = Some(DocumentState {
-                            doc: doc2,
-                            measure: Box::new(measure2),
-                            selection,
-                        });
-                    }
-                }
-            } else {
-                view.content_height = measured;
-
-                let selection: Selection<'static> = Selection::new();
-                view.doc_state = Some(DocumentState {
-                    doc,
-                    measure: Box::new(measure),
-                    selection,
-                });
-            }
+            // Clamp so scrolling stays within the rendered buffer.
+            view.content_height = doc.height().min(MAX_RENDER_HEIGHT_PX as f32);
+            view.doc_state = Some(DocumentState {
+                doc,
+                measure: Box::new(measure),
+                selection: Selection::new(),
+            });
         }
     }
 
     view.title = view.container().caption.clone();
+    view.scroll_to(view.scroll_y);
 }
 
 /// Draw the document into the pixel buffer and capture `last_frame`.
 ///
-/// Resizes the container to fit the full content height, disables CSS
-/// overflow clips, draws, then captures the pixels. All container access
-/// goes through `container_ptr` (see `LitehtmlView::container`), so it does
-/// not invalidate the live document's borrow.
+/// Resizes the pixel buffer to the full content height, which layout doesn't see.
 fn capture_frame(view: &mut LitehtmlView) {
     let w = view.size.width;
     // Clamp: content height is attacker-influenced (hostile CSS), so cap the
@@ -399,9 +369,6 @@ fn capture_frame(view: &mut LitehtmlView) {
     let full_h = (view.content_height.ceil() as u32).clamp(1, MAX_RENDER_HEIGHT_PX);
 
     view.container_mut().inner_mut().resize(w, full_h);
-    view.container_mut()
-        .inner_mut()
-        .set_ignore_overflow_clips(true);
 
     if let Some(ref mut ds) = view.doc_state {
         let clip = Position {
@@ -412,10 +379,6 @@ fn capture_frame(view: &mut LitehtmlView) {
         };
         ds.doc.draw(DrawContext(0), 0.0, 0.0, Some(clip));
     }
-
-    view.container_mut()
-        .inner_mut()
-        .set_ignore_overflow_clips(false);
 
     let phys_w = view.container().inner().width();
     let phys_h = view.container().inner().height();
@@ -475,6 +438,7 @@ fn render_view(view: &mut LitehtmlView) {
     }
 
     if view.html.is_empty() {
+        rebuild_document(view);
         let phys_w = view.container().inner().width();
         let phys_h = view.container().inner().height();
         view.last_frame = ImageInfo::blank(phys_w, phys_h);
@@ -584,13 +548,11 @@ impl Engine for Litehtml {
             _ => String::new(),
         };
 
-        let mut container = Box::new(WebviewContainer::new(w, h, self.scale_factor));
-        let container_ptr: *mut WebviewContainer = &mut *container;
+        let container = Box::new(WebviewContainer::new(w, h, self.scale_factor));
 
         let mut view = LitehtmlView {
             doc_state: None,
-            _container: container,
-            container_ptr,
+            container_ptr: Box::into_raw(container),
             html,
             url,
             title: String::new(),
@@ -651,6 +613,8 @@ impl Engine for Litehtml {
         // No-op: litehtml has no keyboard interaction.
     }
 
+    // litehtml looks for fixed elements at the client position. The page is painted as a whole,
+    // with them where they are when it isn't scrolled, so that's the document position too.
     fn handle_mouse_event(&mut self, id: ViewId, point: Point, event: mouse::Event) {
         match event {
             mouse::Event::WheelScrolled { delta } => {
@@ -664,7 +628,7 @@ impl Engine for Litehtml {
                 view.drag_active = false;
                 if let Some(ref mut state) = view.doc_state {
                     let doc_y = point.y + view.scroll_y;
-                    state.doc.on_lbutton_down(point.x, doc_y, point.x, point.y);
+                    state.doc.on_lbutton_down(point.x, doc_y, point.x, doc_y);
                     state.selection.clear();
                 }
                 view.selection_rects.clear();
@@ -677,7 +641,7 @@ impl Engine for Litehtml {
                 // Notify litehtml of mouse movement for :hover and cursor updates
                 if let Some(ref mut state) = view.doc_state {
                     let doc_y = point.y + view.scroll_y;
-                    state.doc.on_mouse_over(point.x, doc_y, point.x, point.y);
+                    state.doc.on_mouse_over(point.x, doc_y, point.x, doc_y);
                 }
                 view.cursor = css_cursor_to_interaction(view.container().inner().cursor());
 
@@ -695,7 +659,7 @@ impl Engine for Litehtml {
                                 ox,
                                 doc_y,
                                 ox,
-                                oy,
+                                doc_y,
                             );
                         }
                     }
@@ -709,7 +673,7 @@ impl Engine for Litehtml {
                                 point.x,
                                 doc_y,
                                 point.x,
-                                point.y,
+                                doc_y,
                             );
                         }
                         update_selection_rects(view);
@@ -727,7 +691,7 @@ impl Engine for Litehtml {
                 // Always notify litehtml to clear :active pseudo-class state
                 if let Some(ref mut state) = view.doc_state {
                     let doc_y = point.y + view.scroll_y;
-                    state.doc.on_lbutton_up(point.x, doc_y, point.x, point.y);
+                    state.doc.on_lbutton_up(point.x, doc_y, point.x, doc_y);
                 }
                 // Discard anchor clicks produced during text selection.
                 if was_dragging {
@@ -758,8 +722,7 @@ impl Engine for Litehtml {
                 view.scroll_y -= y;
             }
         }
-        let max_scroll = (view.content_height - view.size.height as f32).max(0.0);
-        view.scroll_y = view.scroll_y.clamp(0.0, max_scroll);
+        view.scroll_to(view.scroll_y);
     }
 
     fn goto(&mut self, id: ViewId, page_type: PageType) {
@@ -772,19 +735,14 @@ impl Engine for Litehtml {
                 // Clear image state from the previous page so stale fetches
                 // don't interfere and new images are discovered fresh.
                 view.staged_images.clear();
-                view.container_mut().inner_mut().clear_pending_images();
-                // Clear image baseurls from the previous page
-                view.container().image_baseurls.borrow_mut().clear();
+                view.container_mut().forget_images();
                 view.selection_rects.clear();
 
                 view.html = html;
                 view.scroll_y = 0.0;
                 view.needs_render = true;
             }
-            PageType::Url(url) => {
-                view.container_mut().base_url = url.clone();
-                view.url = url;
-            }
+            PageType::Url(url) => view.url = url,
         }
     }
 
@@ -795,7 +753,7 @@ impl Engine for Litehtml {
         view.doc_state = None;
         // The container requests an image only once, and late results are dropped.
         view.staged_images.clear();
-        view.container_mut().inner_mut().clear_pending_images();
+        view.container_mut().forget_images();
         view.needs_render = true;
     }
 
@@ -864,7 +822,15 @@ impl Engine for Litehtml {
 
     fn take_anchor_click(&mut self, id: ViewId) -> Option<String> {
         let view = self.views.get_mut(id)?;
-        view.container_mut().inner_mut().take_anchor_click()
+        let href = view.container_mut().inner_mut().take_anchor_click()?;
+        // Without a page URL there's nothing to navigate to, even with a `<base href>`.
+        if view.url.is_empty() && href.starts_with('#') {
+            return Some(href);
+        }
+        match resolve_url(&href, "", &view.container().base_url) {
+            Ok(url) => Some(url.into()),
+            Err(_) => Some(href),
+        }
     }
 
     fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
@@ -877,7 +843,7 @@ impl Engine for Litehtml {
                     .borrow()
                     .get(&src)
                     .cloned()
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| view.container().base_url.clone());
                 result.push((id, src, baseurl, redraw_on_ready));
             }
         }
@@ -914,40 +880,101 @@ impl Engine for Litehtml {
         let Some(view) = self.views.get_mut(id) else {
             return false;
         };
-        let state = match view.doc_state.as_ref() {
-            Some(s) => s,
-            None => return false,
-        };
-        let root = match state.doc.root() {
-            Some(r) => r,
-            None => return false,
+        let Some(root) = view.doc_state.as_ref().and_then(|state| state.doc.root()) else {
+            return false;
         };
 
         // Try #id first, then [name="fragment"] (matches browser behavior).
-        // Escape CSS meta-characters so fragments like "foo.bar" don't get
-        // misinterpreted as compound selectors.
-        let escaped = css_escape_ident(fragment);
-        let id_selector = format!("#{escaped}");
-        let el = root.select_one(&id_selector).or_else(|| {
-            let quoted = fragment.replace('\\', "\\\\").replace('"', "\\\"");
-            let name_selector = format!("[name=\"{quoted}\"]");
-            root.select_one(&name_selector)
-        });
-
-        if let Some(el) = el {
-            let pos = el.placement();
-            let max_scroll = (view.content_height - view.size.height as f32).max(0.0);
-            view.scroll_y = pos.y.clamp(0.0, max_scroll);
-            true
+        let find = |fragment: &str| {
+            // Escape CSS meta-characters so fragments like "foo.bar" don't get
+            // misinterpreted as compound selectors.
+            let escaped = css_escape_ident(fragment);
+            root.select_one(&format!("#{escaped}")).or_else(|| {
+                let quoted = fragment.replace('\\', "\\\\").replace('"', "\\\"");
+                root.select_one(&format!("[name=\"{quoted}\"]"))
+            })
+        };
+        let decoded = percent_decode_str(fragment).decode_utf8_lossy();
+        let y = if fragment.is_empty() {
+            0.0
+        } else if let Some(el) = find(fragment).or_else(|| find(&decoded)) {
+            el.placement().y
+        } else if decoded.eq_ignore_ascii_case("top") {
+            0.0
         } else {
-            false
-        }
+            return false;
+        };
+        view.scroll_to(y);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webview::common::take_link;
+
+    const SIZE: Size<u32> = Size::new(800, 600);
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    /// 20x30, all red.
+    const RED_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAeCAIAAACjcKk8AAAAHklEQVR42mP4z8BANmIY1TyqeVTzqOZRzaOah7NmAAGbVcdB4qbPAAAAAElFTkSuQmCC";
+
+    fn show(html: &str) -> (Litehtml, ViewId) {
+        let mut engine = Litehtml::default();
+        let id = engine.new_view(SIZE, Some(PageType::Html(html.into())));
+        (engine, id)
+    }
+
+    fn show_at(url: &str, html: &str) -> (Litehtml, ViewId) {
+        let (mut engine, id) = show("");
+        engine.goto(id, PageType::Url(url.into()));
+        load(&mut engine, id, html);
+        (engine, id)
+    }
+
+    fn load(engine: &mut Litehtml, id: ViewId, html: &str) {
+        engine.goto(id, PageType::Html(html.into()));
+        engine.request_render(id);
+    }
+
+    fn resize(engine: &mut Litehtml, id: ViewId, width: u32, height: u32) {
+        engine.resize(Size::new(width, height));
+        engine.request_render(id);
+    }
+
+    fn red_pixels(engine: &Litehtml, id: ViewId) -> usize {
+        let pixels = engine.get_view(id).pixels().data;
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&p| p == RED)
+            .count()
+    }
+
+    fn click(engine: &mut Litehtml, id: ViewId, x: f32, y: f32) -> Option<String> {
+        let point = Point::new(x, y);
+        for event in [
+            mouse::Event::CursorMoved { position: point },
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            engine.handle_mouse_event(id, point, event);
+        }
+        take_link(engine, id).map(String::from)
+    }
+
+    #[test]
+    fn fixed_elements_are_clicked_where_they_are_drawn() {
+        let page = "<style>body{margin:0}a{display:block}#bar{position:fixed;bottom:0;height:60px}</style>\
+             <a href='https://a.example/article' style='height:5000px'>x</a>\
+             <a id=bar href='https://a.example/bar'>x</a>";
+        let (mut engine, id) = show(page);
+        engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 });
+        let at = |engine: &mut Litehtml, y| click(engine, id, 3.0, y);
+        assert_eq!(at(&mut engine, 70.0).unwrap(), "https://a.example/bar");
+        assert_eq!(at(&mut engine, 570.0).unwrap(), "https://a.example/article");
+    }
 
     #[test]
     fn refresh_requests_images_again() {
@@ -958,5 +985,234 @@ mod tests {
         engine.refresh(id);
         engine.request_render(id);
         assert_eq!(engine.take_pending_images().len(), 1);
+    }
+
+    #[test]
+    fn layout_sees_the_view_size() {
+        let (mut engine, id) = show(
+            "<style>body{margin:0} div{height:10px} @media (max-height:600px){div{height:50vh}}\
+             </style><div></div><p style='margin:0;height:3000px'>",
+        );
+        assert_eq!(engine.get_content_height(id), 3300.0);
+        // The content is taller than the view, and must not count as the viewport.
+        engine.refresh(id);
+        engine.request_render(id);
+        assert_eq!(engine.get_content_height(id), 3300.0);
+        resize(&mut engine, id, 800, 601);
+        assert_eq!(engine.get_content_height(id), 3010.0);
+        resize(&mut engine, id, 800, 400);
+        assert_eq!(engine.get_content_height(id), 3200.0);
+        assert_eq!(engine.get_view(id).image_height(), 3200);
+    }
+
+    #[test]
+    fn overflow_of_the_page_itself_does_not_clip() {
+        for overflow in ["hidden", "auto", "hidden !important"] {
+            let (engine, id) = show(&format!(
+                "<style>html,body{{height:100%;margin:0;overflow:{overflow}}}</style>\
+                 <div style='height:5000px'></div><div style='height:10px;background:#f00'>"
+            ));
+            assert_eq!(engine.get_content_height(id), 5010.0, "{overflow}");
+            assert_eq!(red_pixels(&engine, id), 800 * 10, "{overflow}");
+        }
+    }
+
+    #[test]
+    fn hidden_preheader_stays_hidden() {
+        let (engine, id) = show(
+            "<body style='margin:0'><div style='max-height:0;overflow:hidden'>\
+             <div style='height:20px;background:#f00'></div></div><div style='height:50px'>",
+        );
+        assert_eq!(engine.get_content_height(id), 50.0);
+        assert_eq!(red_pixels(&engine, id), 0);
+    }
+
+    #[test]
+    fn scroll_position_stays_in_range_after_widening() {
+        let block = "<span style='display:inline-block;width:90px;height:90px'></span>";
+        let (mut engine, id) = show(&block.repeat(200));
+        resize(&mut engine, id, 100, 600);
+        engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -1e9 });
+        let narrow = engine.get_scroll_y(id);
+        assert_eq!(narrow, engine.get_content_height(id) - 600.0);
+        resize(&mut engine, id, 800, 600);
+        let wide = engine.get_scroll_y(id);
+        assert!(0.0 < wide && wide < narrow, "{wide}, was {narrow}");
+        assert_eq!(wide, engine.get_content_height(id) - 600.0);
+        resize(&mut engine, id, 20_000, 600);
+        assert_eq!(engine.get_scroll_y(id), 0.0);
+    }
+
+    #[test]
+    fn rebuild_drops_the_selection() {
+        let (mut engine, id) = show("<p>x");
+        let view = engine.views.get_mut(id).unwrap();
+        view.selection_rects.push([0.0; 4]);
+        view.drag_origin = Some((1.0, 1.0));
+        view.drag_active = true;
+        resize(&mut engine, id, 700, 600);
+        let view = engine.views.get_mut(id).unwrap();
+        assert!(view.selection_rects.is_empty() && view.drag_origin.is_none());
+        assert!(!view.drag_active);
+    }
+
+    #[test]
+    fn empty_page_resets_title_and_height() {
+        let (mut engine, id) = show("<title>a</title><p style='height:900px'>");
+        assert_eq!(engine.get_title(id), "a");
+        assert!(engine.get_content_height(id) > 900.0);
+        load(&mut engine, id, "");
+        assert_eq!(engine.get_title(id), "");
+        assert_eq!(engine.get_content_height(id), 0.0);
+    }
+
+    #[test]
+    fn nul_does_not_end_the_page() {
+        let (engine, id) = show("<title>a\0b</title>\0<div style='height:700px'></div>\0");
+        assert_eq!(engine.get_title(id), "a\u{fffd}b");
+        assert!(engine.get_content_height(id) > 700.0);
+    }
+
+    #[test]
+    fn data_images_show_without_a_fetch() {
+        let (mut engine, id) = show(&format!(
+            "<body style='margin:0'><img src='{RED_PNG}' style='display:block'>\
+             <div style='width:20px;height:30px;background:url({RED_PNG})'></div>\
+             <img src='data:image/png;base64,AAAA'><img src='cid:a'>"
+        ));
+        assert_eq!(red_pixels(&engine, id), 2 * 20 * 30);
+        let pending = engine.take_pending_images();
+        let pending: Vec<_> = pending.iter().map(|(_, src, ..)| src.as_str()).collect();
+        assert_eq!(pending, ["cid:a"]);
+        engine.refresh(id);
+        engine.request_render(id);
+        assert_eq!(red_pixels(&engine, id), 2 * 20 * 30);
+    }
+
+    #[test]
+    fn base_href_applies_to_links_and_images() {
+        let page = "https://a.example/dir/page";
+        for (url, base, expected) in [
+            (page, "", "https://a.example/dir/"),
+            (page, "<base href='/x/'>", "https://a.example/x/"),
+            (
+                page,
+                "<base target=_blank><base href=/1/><base href=/2/>",
+                "https://a.example/1/",
+            ),
+            (
+                page,
+                "<base href='http://['><base href=/2/>",
+                "https://a.example/dir/",
+            ),
+            (
+                page,
+                "<base href='https://b.example/y/'>",
+                "https://b.example/y/",
+            ),
+            (
+                "",
+                "<base href='https://b.example/y/'>",
+                "https://b.example/y/",
+            ),
+        ] {
+            let (mut engine, id) = show_at(
+                url,
+                &format!(
+                    "{base}<a href=next style='display:block;height:50px'></a><img src=i.png>"
+                ),
+            );
+            for _ in 0..2 {
+                let link = click(&mut engine, id, 20.0, 20.0);
+                assert_eq!(link, Some(format!("{expected}next")), "{base}");
+                let (_, src, baseurl, _) = engine.take_pending_images().remove(0);
+                let image = resolve_url(&src, &baseurl, &engine.get_url(id)).unwrap();
+                assert_eq!(image.as_str(), format!("{expected}i.png"), "{base}");
+                engine.refresh(id);
+                engine.request_render(id);
+            }
+        }
+    }
+
+    #[test]
+    fn base_href_does_not_outlive_its_page() {
+        let (mut engine, id) = show_at("https://a.example/", "<base href='https://b.example/'>");
+        load(
+            &mut engine,
+            id,
+            "<a href=next style='display:block;height:50px'></a>",
+        );
+        let link = click(&mut engine, id, 20.0, 20.0);
+        assert_eq!(link.as_deref(), Some("https://a.example/next"));
+    }
+
+    #[test]
+    fn fragments_find_their_element() {
+        let ids = ["a%20b", "a b", "\u{e9}", "x.y"];
+        let targets = ids.map(|id| format!("<div id='{id}' style='height:1000px'></div>"));
+        let html = format!(
+            "<body style='margin:0'><div style='height:1000px'></div>{}\
+             <a name=named style='display:block;height:1000px'></a>",
+            targets.concat()
+        );
+        let (mut engine, id) = show(&html);
+        for (fragment, expected) in [
+            ("a%20b", Some(1000.0)),
+            ("a b", Some(2000.0)),
+            ("a%20%62", Some(2000.0)),
+            ("%C3%A9", Some(3000.0)),
+            ("\u{e9}", Some(3000.0)),
+            ("x.y", Some(4000.0)),
+            ("named", Some(5000.0)),
+            ("n%61med", Some(5000.0)),
+            ("", Some(0.0)),
+            ("Top", Some(0.0)),
+            ("t%6Fp", Some(0.0)),
+            ("missing", None),
+        ] {
+            engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 });
+            let before = engine.get_scroll_y(id);
+            let found = engine.scroll_to_fragment(id, fragment);
+            assert_eq!(found, expected.is_some(), "{fragment}");
+            assert_eq!(
+                engine.get_scroll_y(id),
+                expected.unwrap_or(before),
+                "{fragment}"
+            );
+        }
+
+        let (mut engine, id) = show("<div style='height:2000px'></div><p id=top>");
+        assert!(engine.scroll_to_fragment(id, "top"));
+        assert!(engine.get_scroll_y(id) > 0.0);
+    }
+
+    #[test]
+    fn fragment_links() {
+        const PAGE: &str = "https://a.example/page";
+        let base = "<base href='https://b.example/'>";
+        for (url, base, href, link) in [
+            ("", "", "#part", None),
+            ("", base, "#part", None),
+            (PAGE, "", "#part", None),
+            (PAGE, "<base href='/page'>", "#part", None),
+            (PAGE, base, "#part", Some("https://b.example/#part")),
+            (PAGE, base, "https://a.example/page#part", None),
+        ] {
+            let html = format!(
+                "{base}<a href='{href}' style='display:block;height:50px'></a>\
+                 <div style='height:1000px'></div><p id=part style='height:1000px'>"
+            );
+            let (mut engine, id) = show_at(url, &html);
+            assert_eq!(
+                click(&mut engine, id, 20.0, 20.0).as_deref(),
+                link,
+                "{url} {base}"
+            );
+            assert_eq!(
+                engine.get_scroll_y(id) > 1000.0,
+                link.is_none(),
+                "{url} {base}"
+            );
+        }
     }
 }

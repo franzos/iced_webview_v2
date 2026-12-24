@@ -7,7 +7,7 @@ pub mod advanced;
 pub mod basic;
 
 /// Logic shared verbatim between the basic and advanced webviews.
-mod common;
+pub(crate) mod common;
 
 /// Shader-based rendering widget for engines that manage their own scrolling
 /// (e.g. servo, cef, blitz). Uses direct GPU texture updates to avoid Handle
