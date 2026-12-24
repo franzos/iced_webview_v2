@@ -1,62 +1,32 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use iced::mouse::{self, Interaction};
 use iced::wgpu;
 use iced::widget::shader;
-use iced::{keyboard, Event, Point, Rectangle, Size};
+use iced::Rectangle;
 
-use crate::webview::basic::Action;
-use crate::{FramePixels, ImageInfo};
+use crate::{FramePixels, ViewId};
 
 #[cfg(feature = "blitz")]
-use crate::engines::GpuFrameHandle;
+use crate::engines::{GpuFrame, GpuFrameHandle};
 
-/// Shader-based rendering for servo webview content.
-///
-/// Uses direct GPU texture updates (`queue.write_texture()`) instead of iced's
-/// image Handle cache, avoiding the texture allocation churn and visible
-/// flickering that happens during rapid frame updates (e.g. scrolling).
-pub struct WebViewShaderProgram<'a> {
-    image_info: &'a ImageInfo,
-    cursor: Interaction,
-    scale_observer: Arc<AtomicU32>,
-    #[cfg(feature = "blitz")]
-    gpu_frame: Option<GpuFrameHandle>,
-}
+/// How many frames in a row a view may go undrawn before its texture is dropped. Windows share
+/// the pipeline, and each of them counts its frames.
+const MAX_IDLE: u8 = 60;
 
-impl<'a> WebViewShaderProgram<'a> {
-    pub fn new(
-        image_info: &'a ImageInfo,
-        cursor: Interaction,
-        scale_observer: Arc<AtomicU32>,
-    ) -> Self {
-        Self {
-            image_info,
-            cursor,
-            scale_observer,
-            #[cfg(feature = "blitz")]
-            gpu_frame: None,
-        }
-    }
-
-    #[cfg(feature = "blitz")]
-    pub fn with_gpu_frame(mut self, handle: Option<GpuFrameHandle>) -> Self {
-        self.gpu_frame = handle;
-        self
-    }
-}
-
-#[derive(Default)]
-pub struct ShaderState {
-    bounds: Size<u32>,
-}
-
+/// Draws a frame through a texture of its own instead of iced's image cache, which would
+/// allocate a new one for every frame and flicker while scrolling.
 pub struct WebViewPrimitive {
+    pub(crate) id: ViewId,
     pub(crate) pixels: FramePixels,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) scale_observer: Arc<AtomicU32>,
+    /// The view's width in the pixels of the frame, without the rounding.
+    pub(crate) frame_width: f32,
+    /// Where the view starts in the window. `prepare` learns it, `draw` needs it.
+    pub(crate) origin: AtomicU32,
     #[cfg(feature = "blitz")]
     pub(crate) gpu_frame: Option<GpuFrameHandle>,
 }
@@ -70,49 +40,149 @@ impl std::fmt::Debug for WebViewPrimitive {
     }
 }
 
+struct Entry<T> {
+    texture: T,
+    size: (u32, u32),
+    generation: Option<u64>,
+    idle: u8,
+}
+
+/// One texture per view.
+struct Textures<T>(HashMap<ViewId, Entry<T>>);
+
+impl<T> Textures<T> {
+    /// The texture of a view if it lacks the frame of this generation. The caller draws it.
+    fn outdated(
+        &mut self,
+        id: ViewId,
+        size: (u32, u32),
+        generation: u64,
+        create: impl FnOnce() -> T,
+    ) -> Option<&T> {
+        if self.0.get(&id).is_none_or(|entry| entry.size != size) {
+            let entry = Entry {
+                texture: create(),
+                size,
+                generation: None,
+                idle: 0,
+            };
+            self.0.insert(id, entry);
+        }
+        let entry = self.0.get_mut(&id)?;
+        entry.idle = 0;
+        let drawn = entry.generation.replace(generation);
+        (drawn != Some(generation)).then_some(&entry.texture)
+    }
+
+    fn trim(&mut self) {
+        self.0.retain(|_, entry| {
+            entry.idle += 1;
+            entry.idle <= MAX_IDLE
+        });
+    }
+}
+
 pub struct WebViewPipeline {
-    texture: wgpu::Texture,
-    texture_view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
+    textures: Textures<(wgpu::Texture, wgpu::BindGroup)>,
     bind_group_layout: wgpu::BindGroupLayout,
-    bind_group: wgpu::BindGroup,
     render_pipeline: wgpu::RenderPipeline,
-    texture_size: (u32, u32),
     texture_format: wgpu::TextureFormat,
-    /// Generation of the last-uploaded pixel buffer; skips redundant uploads.
-    last_uploaded: Option<u64>,
-    /// Vello renderer bound to iced's wgpu device. `Mutex` is needed because
-    /// iced's `Pipeline` trait requires `Sync` and `vello::Renderer` contains
-    /// internal `RefCell`s. Lock contention is nil — only `prepare` touches it.
+    /// Vello renderer bound to iced's wgpu device, or why there is none. `Mutex` is needed
+    /// because iced's `Pipeline` trait requires `Sync` and `vello::Renderer` contains
+    /// internal `RefCell`s. It is never locked.
     #[cfg(feature = "blitz")]
-    vello: std::sync::Mutex<Option<vello::Renderer>>,
+    vello: std::sync::Mutex<Option<Result<vello::Renderer, vello::Error>>>,
 }
 
 impl WebViewPipeline {
-    fn recreate_texture(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let (texture, texture_view) =
-            create_texture(device, width.max(1), height.max(1), self.texture_format);
-
-        self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("webview_bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
+    /// See [`Textures::outdated`]. A new texture is transparent, which the shader shows as white.
+    fn outdated_texture(
+        &mut self,
+        device: &wgpu::Device,
+        id: ViewId,
+        (width, height): (u32, u32),
+        generation: u64,
+    ) -> Option<wgpu::Texture> {
+        let create = || {
+            let texture = create_texture(device, width, height, self.texture_format);
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("webview_bind_group"),
+                layout: &self.bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-
-        self.texture = texture;
-        self.texture_view = texture_view;
-        self.texture_size = (width, height);
-        self.last_uploaded = None;
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
+            (texture, bind_group)
+        };
+        self.textures
+            .outdated(id, (width, height), generation, create)
+            .map(|(texture, _)| texture.clone())
     }
+
+    #[cfg(feature = "blitz")]
+    fn render_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: ViewId,
+        generation: u64,
+        frame: &GpuFrame,
+    ) {
+        let size = (frame.width, frame.height);
+        let Some(texture) = self.outdated_texture(device, id, size, generation) else {
+            return;
+        };
+        let vello = self.vello.get_mut().unwrap();
+        let renderer = vello.get_or_insert_with(|| {
+            vello::Renderer::new(
+                device,
+                vello::RendererOptions {
+                    use_cpu: false,
+                    num_init_threads: std::num::NonZeroUsize::new(1),
+                    antialiasing_support: vello::AaSupport::area_only(),
+                    pipeline_cache: None,
+                },
+            )
+            .inspect_err(|err| log::error!("iced_webview: vello renderer init failed: {err}"))
+        });
+        let Ok(renderer) = renderer else {
+            return;
+        };
+        if let Err(err) = renderer.render_to_texture(
+            device,
+            queue,
+            &frame.scene,
+            &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            &vello::RenderParams {
+                base_color: vello::peniko::Color::WHITE,
+                width: frame.width,
+                height: frame.height,
+                antialiasing_method: vello::AaConfig::Area,
+            },
+        ) {
+            log::warn!("iced_webview: vello render_to_texture failed: {err}");
+        }
+    }
+}
+
+/// Instead of an origin: stretch the frame over the view.
+const STRETCH: u32 = 0;
+
+/// The first physical pixel of a view, which can lie outside the window, as one number.
+/// `STRETCH` if the frame has another scale, as with two windows that differ in it.
+fn pack_origin(bounds: Rectangle, scale: f32, frame_width: f32) -> u32 {
+    if (bounds.width * scale - frame_width).abs() > 1.0 {
+        return STRETCH;
+    }
+    // iced adds this before rounding the clip bounds.
+    const NUDGE: f32 = 0.001;
+    let pack = |start: f32| {
+        let pixel = (start * scale + NUDGE).round();
+        (pixel.clamp(-32767.0, 32766.0) + 32768.0) as u32
+    };
+    pack(bounds.x) | pack(bounds.y) << 16
 }
 
 // Blitz on the GPU path writes via vello (a compute pipeline), which requires
@@ -140,8 +210,8 @@ fn create_texture(
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("webview_texture"),
         size: wgpu::Extent3d {
             width,
@@ -163,9 +233,7 @@ fn create_texture(
             usage
         },
         view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
+    })
 }
 
 // -- Primitive ----------------------------------------------------------------
@@ -178,75 +246,39 @@ impl shader::Primitive for WebViewPrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
+        bounds: &Rectangle,
         viewport: &shader::Viewport,
     ) {
+        let scale = viewport.scale_factor();
         self.scale_observer
-            .store(viewport.scale_factor().to_bits(), Ordering::Relaxed);
+            .store(scale.to_bits(), Ordering::Relaxed);
+        let origin = pack_origin(*bounds, scale, self.frame_width);
+        self.origin.store(origin, Ordering::Relaxed);
 
         #[cfg(feature = "blitz")]
         if let Some(handle) = &self.gpu_frame {
-            if let Some(frame) = handle.lock().unwrap().take() {
-                if frame.width > 0 && frame.height > 0 {
-                    if (frame.width, frame.height) != pipeline.texture_size {
-                        pipeline.recreate_texture(device, frame.width, frame.height);
-                    }
-                    let mut guard = pipeline.vello.lock().unwrap();
-                    let renderer = match guard.as_mut() {
-                        Some(renderer) => renderer,
-                        None => match vello::Renderer::new(
-                            device,
-                            vello::RendererOptions {
-                                use_cpu: false,
-                                num_init_threads: std::num::NonZeroUsize::new(1),
-                                antialiasing_support: vello::AaSupport::area_only(),
-                                pipeline_cache: None,
-                            },
-                        ) {
-                            Ok(renderer) => guard.insert(renderer),
-                            Err(err) => {
-                                log::error!("iced_webview: vello renderer init failed: {err}");
-                                return;
-                            }
-                        },
-                    };
-                    if let Err(err) = renderer.render_to_texture(
-                        device,
-                        queue,
-                        &frame.scene,
-                        &pipeline.texture_view,
-                        &vello::RenderParams {
-                            base_color: vello::peniko::Color::TRANSPARENT,
-                            width: frame.width,
-                            height: frame.height,
-                            antialiasing_method: vello::AaConfig::Area,
-                        },
-                    ) {
-                        log::warn!("iced_webview: vello render_to_texture failed: {err}");
-                    }
-                }
+            if let Some(frame) = handle.lock().unwrap().as_ref() {
+                pipeline.render_scene(device, queue, self.id, self.pixels.generation, frame);
+                return;
             }
-            return;
-        }
-
-        if (self.width, self.height) != pipeline.texture_size {
-            pipeline.recreate_texture(device, self.width, self.height);
-        }
-
-        if pipeline.last_uploaded == Some(self.pixels.generation) {
-            return;
         }
 
         let expected_len = 4 * self.width as usize * self.height as usize;
-        if self.pixels.data.len() == expected_len && self.width > 0 && self.height > 0 {
+        if expected_len == 0 || self.pixels.data().len() != expected_len {
+            return;
+        }
+        let size = (self.width, self.height);
+        if let Some(texture) =
+            pipeline.outdated_texture(device, self.id, size, self.pixels.generation)
+        {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &pipeline.texture,
+                    texture: &texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &self.pixels.data,
+                self.pixels.data(),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(4 * self.width),
@@ -258,17 +290,17 @@ impl shader::Primitive for WebViewPrimitive {
                     depth_or_array_layers: 1,
                 },
             );
-            pipeline.last_uploaded = Some(self.pixels.generation);
         }
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if self.width == 0 || self.height == 0 {
-            return true;
+        if let Some(Entry { texture, .. }) = pipeline.textures.0.get(&self.id) {
+            let origin = self.origin.load(Ordering::Relaxed);
+            render_pass.set_pipeline(&pipeline.render_pipeline);
+            render_pass.set_bind_group(0, &texture.1, &[]);
+            // The instance index carries the origin, which saves a buffer per drawn view.
+            render_pass.draw(0..3, origin..origin + 1);
         }
-        render_pass.set_pipeline(&pipeline.render_pipeline);
-        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
-        render_pass.draw(0..3, 0..1);
         true
     }
 }
@@ -277,53 +309,18 @@ impl shader::Primitive for WebViewPrimitive {
 
 impl shader::Pipeline for WebViewPipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let texture_format = pick_texture_format(format);
-        let (texture, texture_view) = create_texture(device, 1, 1, texture_format);
-
-        // Buffer is rasterized at physical resolution, so it maps ~1:1 to the
-        // surface — nearest-neighbor keeps text crisp instead of resampling.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("webview_sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("webview_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("webview_bind_group"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+                count: None,
+            }],
         });
 
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -367,97 +364,17 @@ impl shader::Pipeline for WebViewPipeline {
         });
 
         Self {
-            texture,
-            texture_view,
-            sampler,
+            textures: Textures(HashMap::new()),
             bind_group_layout,
-            bind_group,
             render_pipeline,
-            texture_size: (1, 1),
-            texture_format,
-            last_uploaded: None,
+            texture_format: pick_texture_format(format),
             #[cfg(feature = "blitz")]
             vello: std::sync::Mutex::new(None),
         }
     }
-}
 
-// -- Program ------------------------------------------------------------------
-
-impl<'a> shader::Program<Action> for WebViewShaderProgram<'a> {
-    type State = ShaderState;
-    type Primitive = WebViewPrimitive;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<shader::Action<Action>> {
-        let size = Size::new(bounds.width.round() as u32, bounds.height.round() as u32);
-        if state.bounds != size {
-            state.bounds = size;
-            return Some(shader::Action::publish(Action::Resize(size)));
-        }
-
-        match event {
-            Event::Keyboard(event) => {
-                if let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(c),
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if modifiers.command() && c.as_str() == "c" {
-                        return Some(shader::Action::publish(Action::CopySelection));
-                    }
-                }
-                Some(shader::Action::publish(Action::SendKeyboardEvent(
-                    event.clone(),
-                )))
-            }
-            Event::Mouse(event) => {
-                if let Some(point) = cursor.position_in(bounds) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        *event, point,
-                    )))
-                } else if matches!(event, mouse::Event::CursorLeft) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        *event,
-                        Point::ORIGIN,
-                    )))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        _cursor: mouse::Cursor,
-        _bounds: Rectangle,
-    ) -> Self::Primitive {
-        WebViewPrimitive {
-            pixels: self.image_info.pixels(),
-            width: self.image_info.image_width(),
-            height: self.image_info.image_height(),
-            scale_observer: self.scale_observer.clone(),
-            #[cfg(feature = "blitz")]
-            gpu_frame: self.gpu_frame.clone(),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Self::State,
-        _bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Interaction {
-        self.cursor
+    fn trim(&mut self) {
+        self.textures.trim();
     }
 }
 
@@ -466,32 +383,108 @@ impl<'a> shader::Program<Action> for WebViewShaderProgram<'a> {
 const SHADER_SOURCE: &str = r#"
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+    @location(0) @interpolate(flat) origin: vec2<i32>,
+    @location(1) @interpolate(flat) stretch: u32,
+    @location(2) uv: vec2<f32>,
 };
 
 @vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
+fn vs_main(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) origin: u32,
+) -> VertexOutput {
     // Fullscreen triangle: 3 vertices covering [-1,3] in clip space
     var out: VertexOutput;
     let x = f32(i32(vi & 1u)) * 4.0 - 1.0;
     let y = f32(i32(vi >> 1u)) * 4.0 - 1.0;
     out.position = vec4<f32>(x, y, 0.0, 1.0);
-    out.uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+    out.origin = vec2<i32>(i32(origin & 0xffffu), i32(origin >> 16u)) - 32768;
+    out.stretch = u32(origin == 0u);
+    out.uv = vec2<f32>(x + 1.0, 1.0 - y) / 2.0;
     return out;
 }
 
 @group(0) @binding(0) var t_texture: texture_2d<f32>;
-@group(0) @binding(1) var t_sampler: sampler;
 
+// One texel per pixel, on white. The texture can be larger or smaller than the view.
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(t_texture, t_sampler, in.uv);
+    let size = vec2<i32>(textureDimensions(t_texture));
+    var texel = vec2<i32>(in.position.xy) - in.origin;
+    if in.stretch != 0u {
+        texel = clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
+    }
+    if any(texel < vec2<i32>(0)) || any(texel >= size) {
+        return vec4<f32>(1.0);
+    }
+    let color = textureLoad(t_texture, texel, 0);
+    return vec4<f32>(color.rgb + 1.0 - color.a, 1.0);
 }
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_gets_a_texture_of_its_own() {
+        let mut textures = Textures(HashMap::new());
+        assert_eq!(textures.outdated(1, (8, 8), 5, || "a"), Some(&"a"));
+        assert_eq!(textures.outdated(2, (8, 8), 6, || "b"), Some(&"b"));
+        // Neither switching back nor a second window draws it again.
+        assert_eq!(textures.outdated(1, (8, 8), 5, || "c"), None);
+        assert_eq!(textures.0[&1].texture, "a");
+
+        assert_eq!(textures.outdated(1, (8, 8), 7, || "c"), Some(&"a"));
+        assert_eq!(textures.outdated(1, (9, 8), 7, || "d"), Some(&"d"));
+    }
+
+    #[test]
+    fn unused_texture_is_dropped() {
+        let mut textures = Textures(HashMap::new());
+        textures.outdated(1, (8, 8), 5, || ());
+        textures.outdated(2, (8, 8), 6, || ());
+        for _ in 0..MAX_IDLE {
+            textures.outdated(2, (8, 8), 6, || ());
+            textures.trim();
+        }
+        assert!(textures.0.contains_key(&1));
+        textures.trim();
+        assert!(!textures.0.contains_key(&1));
+        assert!(textures.0.contains_key(&2));
+        // The frame is still there, so the view can be drawn again.
+        assert!(textures.outdated(1, (8, 8), 5, || ()).is_some());
+    }
+
+    #[test]
+    fn origin_survives_packing() {
+        let unpack = |origin: u32| {
+            let part = |bits: u32| bits as i32 - 32768;
+            (part(origin & 0xffff), part(origin >> 16))
+        };
+        for (x, y, scale, expected) in [
+            (0.0, 0.0, 1.0, (0, 0)),
+            (188.0, 7.0, 1.25, (235, 9)),
+            (187.0, 7.0, 1.5, (281, 11)),
+            (-1.0, -1.0, 1.0, (-1, -1)),
+            (10.0, -9000.0, 2.0, (20, -18000)),
+            (5.2499, 10.4998, 2.0, (11, 21)),
+            (10.4998, 10.498, 1.0, (11, 10)),
+        ] {
+            let bounds = Rectangle::new(iced::Point::new(x, y), iced::Size::new(9.0, 9.0));
+            assert_eq!(unpack(pack_origin(bounds, scale, 9.0 * scale)), expected);
+        }
+    }
+
+    #[test]
+    fn frame_of_another_scale_is_stretched() {
+        let bounds = Rectangle::new(iced::Point::new(-1e9, -1e9), iced::Size::new(400.0, 9.0));
+        for (scale, frame_scale, stretch) in [(1.0, 1.0, false), (1.0, 2.0, true), (2.0, 1.0, true)]
+        {
+            let origin = pack_origin(bounds, scale, 400.0 * frame_scale);
+            assert_eq!(origin == STRETCH, stretch, "{scale} {frame_scale}");
+        }
+    }
 
     #[cfg(feature = "blitz")]
     #[test]

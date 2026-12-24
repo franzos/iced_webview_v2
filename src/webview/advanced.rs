@@ -1,53 +1,50 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
-use iced::advanced::image as core_image;
-use iced::advanced::{
-    self, layout,
-    renderer::{self},
-    widget::Tree,
-    Layout, Shell, Widget,
-};
 use iced::keyboard;
-use iced::mouse::{self, Interaction};
+use iced::mouse;
+#[cfg(any(feature = "litehtml", feature = "blitz"))]
+use iced::{time, Subscription};
 use iced::{Element, Point, Size, Task};
-use iced::{Event, Length, Rectangle};
 use url::Url;
 
-use crate::webview::{common, ON_ACTION_REQUIRED};
-use crate::{engines, ImageInfo, PageType, ViewId};
-
-#[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-use crate::webview::shader_widget::WebViewPrimitive;
-#[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-use iced::widget::shader;
+use crate::webview::common;
+use crate::webview::widget::{self, ViewEvent};
+use crate::{engines, PageType, ViewId};
 
 #[allow(missing_docs)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     CloseView(ViewId),
+    /// Creates a view. [`WebView::on_create_view`] gets its id.
     CreateView(PageType),
+    /// Servo and CEF only, the others keep no history
     GoBackward(ViewId),
+    /// Servo and CEF only, the others keep no history
     GoForward(ViewId),
     GoToUrl(ViewId, Url),
+    /// Loads the page of a view again
     Refresh(ViewId),
     SendKeyboardEvent(ViewId, keyboard::Event),
     SendMouseEvent(ViewId, mouse::Event, Point),
-    /// Call this periodically to update a view
+    /// Lets the engine work and draws a view if it changed
     Update(ViewId),
-    /// Call this periodically to update a view(s)
+    /// Lets the engine work and draws all views that changed. `subscription()` sends it.
     UpdateAll,
+    /// Resizes all views. The widget sends it.
     Resize(Size<u32>),
-    /// Copy the current text selection to clipboard
+    /// Hands the selected text to [`WebView::on_copy`]
     CopySelection(ViewId),
     /// Internal: carries the result of a URL fetch for engines without native URL support.
-    /// On success returns `(html, css_cache)`.
+    /// On success returns `(html, css_cache)`. The String is the URL after redirects, or the
+    /// requested one on error. The u64 is the navigation epoch, stale results are discarded.
     #[doc(hidden)]
     FetchComplete(
         ViewId,
         String,
         Result<(String, HashMap<String, String>), String>,
+        u64,
     ),
     /// Internal: carries the result of an image fetch.
     /// The bool is `redraw_on_ready`, the u64 is the navigation epoch.
@@ -60,10 +57,9 @@ pub enum Action {
 
 /// The Advanced WebView widget that creates and shows webview(s).
 ///
-/// **Important:** You must drive the webview with a periodic
-/// [`Action::Update`] / [`Action::UpdateAll`] subscription (e.g. via
-/// `iced::time::every`). Without it the webview will never render and the
-/// screen stays blank.
+/// **Important:** Use `subscription()` with litehtml and Blitz. With Servo and CEF, send
+/// [`Action::UpdateAll`] from a timer. Without updates, Servo and CEF show nothing, and litehtml
+/// and Blitz don't redraw after a resize.
 ///
 /// ```rust,ignore
 /// fn subscription(&self) -> iced::Subscription<Message> {
@@ -71,11 +67,14 @@ pub enum Action {
 ///         .map(|_| Message::WebView(Action::UpdateAll))
 /// }
 /// ```
+///
+/// All views have the same size. To show views of different sizes next to each other, use a
+/// `WebView` for each size. Servo and CEF allow only one per process.
 pub struct WebView<Engine, Message>
 where
     Engine: engines::Engine,
 {
-    engine: Engine,
+    pub(super) engine: Engine,
     view_size: Size<u32>,
     scale_factor: f32,
     on_close_view: Option<Box<dyn Fn(ViewId) -> Message>>,
@@ -85,13 +84,10 @@ where
     on_title_change: Option<Box<dyn Fn(ViewId, String) -> Message>>,
     titles: HashMap<ViewId, String>,
     on_copy: Option<Box<dyn Fn(String) -> Message>>,
-    action_mapper: Option<Arc<dyn Fn(Action) -> Message + Send + Sync>>,
-    inflight_images: usize,
-    /// Images fetched for the current navigation; capped at `MAX_IMAGES`.
-    fetched_images: usize,
-    nav_epochs: HashMap<ViewId, u64>,
-    /// Window scale factor observed by the shader path (f32 bits; `0` = unset).
-    scale_observer: Arc<AtomicU32>,
+    action_mapper: Option<common::Mapper<Action, Message>>,
+    pub(super) loads: common::Loads,
+    /// Window scale factor observed by the widget (f32 bits; `0` = unset).
+    pub(super) scale_observer: Arc<AtomicU32>,
 }
 
 impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> Default
@@ -118,9 +114,7 @@ impl<Engine: engines::Engine, Message: Send + Clone + 'static> WebView<Engine, M
             titles: HashMap::new(),
             on_copy: None,
             action_mapper: None,
-            inflight_images: 0,
-            fetched_images: 0,
-            nav_epochs: HashMap::new(),
+            loads: common::Loads::new(),
             scale_observer: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -132,16 +126,42 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         Self::default()
     }
 
-    /// Override the display scale factor for HiDPI rendering.
-    /// The engine renders at `logical_size * scale_factor` pixels. The library
-    /// auto-detects the window scale factor, so calling this is only needed to
-    /// force a specific value.
+    /// Set the display scale factor for HiDPI rendering.
+    /// The engine renders at `logical_size * scale_factor` pixels.
+    ///
+    /// The widget detects the scale of the window and overwrites this value with it once it's
+    /// drawn.
     pub fn set_scale_factor(&mut self, scale: f32) {
         if (self.scale_factor - scale).abs() <= f32::EPSILON {
             return;
         }
         self.scale_factor = scale;
         self.engine.set_scale_factor(scale);
+        self.engine.render();
+    }
+
+    /// Turn loading of remote images, stylesheets and other resources on or off, for all views.
+    /// It's on by default. `data:` images always show.
+    ///
+    /// Returns whether the engine enforces it. If it returns `false`, as with CEF, remote
+    /// content loads either way.
+    ///
+    /// Turning it off stops new requests at once. Requests already running aren't cancelled:
+    /// their images still show unless the page is refreshed, and a page that is being fetched
+    /// may still get its stylesheets. Images that have loaded stay until [`Action::Refresh`].
+    ///
+    /// Turning it on applies to pages that start loading afterwards. Use [`Action::Refresh`] to
+    /// apply it to the current page.
+    ///
+    /// The page itself is always fetched, redirects included, and so are links the user follows.
+    ///
+    /// Servo runs scripts. While it's off, they can't load anything, or request another page without
+    /// a click or Enter. Turning it on starts a new history for a view with its next page or refresh.
+    pub fn set_remote_content(&mut self, enabled: bool) -> bool {
+        if !enabled {
+            common::block_remote(&mut self.loads);
+        }
+        self.engine.set_remote_content(enabled)
     }
 
     fn query_scale_factor(&self) -> Task<Message> {
@@ -160,7 +180,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         self
     }
 
-    /// Subscribe to url change events
+    /// Subscribe to changes of the URL of any view.
+    ///
+    /// It's `about:blank` for [`PageType::Html`], and for a URL until its first page has arrived.
     pub fn on_url_change(
         mut self,
         on_url_change: impl Fn(ViewId, String) -> Message + 'static,
@@ -178,7 +200,11 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         self
     }
 
-    /// Subscribe to copy events (text selection copied via Ctrl+C / Cmd+C)
+    /// Called with the selected text on Ctrl+C / Cmd+C in a focused view, and on
+    /// [`Action::CopySelection`]. The app puts it on the clipboard.
+    ///
+    /// Works with litehtml and Blitz. In Blitz it covers the text of the page, not of text fields.
+    /// Servo and CEF use the system clipboard on their own and don't call this.
     pub fn on_copy(mut self, on_copy: impl Fn(String) -> Message + 'static) -> Self {
         self.on_copy = Some(Box::new(on_copy));
         self
@@ -186,8 +212,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
     /// Provide a mapper from [`Action`] to `Message` so the webview can spawn
     /// async tasks that route back through the iced update loop. **Required**
-    /// for litehtml and blitz engines — without it, URL navigation and image
-    /// loading will not work.
+    /// for litehtml and Blitz: without it, they load no URLs, and litehtml no
+    /// remote images.
+    ///
+    /// With both, a clicked http(s) link arrives here as [`Action::GoToUrl`]. Pass it to `update`
+    /// to follow it. Links with other schemes, such as `mailto:`, do nothing. Servo and CEF follow
+    /// links on their own.
     pub fn on_action(mut self, mapper: impl Fn(Action) -> Message + Send + Sync + 'static) -> Self {
         self.action_mapper = Some(Arc::new(mapper));
         self
@@ -202,44 +232,89 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
     /// Passes update to webview
     pub fn update(&mut self, action: Action) -> Task<Message> {
-        let mut tasks = Vec::new();
-
-        // Check url & title for changes and callback if so. Poll only on ticks
-        // and navigation actions, not per-event actions like SendMouseEvent
-        // (get_url/get_title can be FFI calls).
-        if matches!(
+        // Poll only on ticks and navigation actions, not per-event actions
+        // like SendMouseEvent (get_url/get_title can be FFI calls).
+        let report = matches!(
             action,
             Action::Update(_)
                 | Action::UpdateAll
+                | Action::CreateView(_)
                 | Action::GoToUrl(..)
                 | Action::GoBackward(_)
                 | Action::GoForward(_)
                 | Action::Refresh(_)
                 | Action::FetchComplete(..)
-        ) {
-            if let Some(on_url_change) = &self.on_url_change {
-                for (id, url) in self.urls.iter_mut() {
-                    let engine_url = self.engine.get_url(*id);
-                    if *url != engine_url {
-                        tasks.push(Task::done(on_url_change(*id, engine_url.clone())));
-                        *url = engine_url;
-                    }
-                }
-            }
-            if let Some(on_title_change) = &self.on_title_change {
-                for (id, title) in self.titles.iter_mut() {
-                    let engine_title = self.engine.get_title(*id);
-                    if *title != engine_title {
-                        tasks.push(Task::done(on_title_change(*id, engine_title.clone())));
-                        *title = engine_title;
-                    }
+        );
+        let mut tasks = vec![self.apply(action)];
+        if report {
+            self.report_changes(&mut tasks);
+        }
+        Task::batch(tasks)
+    }
+
+    /// Store the URL and title of every view, and tell the app which ones changed.
+    fn report_changes(&mut self, tasks: &mut Vec<Task<Message>>) {
+        for (&id, url) in &mut self.urls {
+            let engine_url = common::without_credentials(self.engine.get_url(id));
+            if *url != engine_url {
+                *url = engine_url;
+                if let Some(on_url_change) = &self.on_url_change {
+                    tasks.push(Task::done(on_url_change(id, url.clone())));
                 }
             }
         }
+        for (&id, title) in &mut self.titles {
+            let engine_title = self.engine.get_title(id);
+            if *title != engine_title {
+                *title = engine_title;
+                if let Some(on_title_change) = &self.on_title_change {
+                    tasks.push(Task::done(on_title_change(id, title.clone())));
+                }
+            }
+        }
+    }
+
+    /// Hand the selected text of a view to the app.
+    fn copy_selection(&self, view_id: ViewId) -> Task<Message> {
+        match (&self.on_copy, self.engine.get_selected_text(view_id)) {
+            (Some(on_copy), Some(text)) => Task::done(on_copy(text)),
+            _ => Task::none(),
+        }
+    }
+
+    /// Go where a clicked link leads, through the app if it set a mapper.
+    fn follow_link(&mut self, view_id: ViewId) -> Task<Message> {
+        let Some(url) = common::take_link(&mut self.engine, view_id) else {
+            return Task::none();
+        };
+        match &self.action_mapper {
+            Some(mapper) => Task::done(mapper(Action::GoToUrl(view_id, url))),
+            None => self.update(Action::GoToUrl(view_id, url)),
+        }
+    }
+
+    /// Show the images that arrived and fetch the ones found during layout.
+    fn update_images(&mut self) -> Task<Message> {
+        common::flush_images(&mut self.engine, &mut self.loads, self.view_size);
+
+        #[cfg(any(feature = "litehtml", feature = "blitz"))]
+        return common::dispatch_images(
+            &mut self.engine,
+            &mut self.loads,
+            &self.action_mapper,
+            Action::ImageFetchComplete,
+        );
+        #[cfg(not(any(feature = "litehtml", feature = "blitz")))]
+        Task::none()
+    }
+
+    fn apply(&mut self, action: Action) -> Task<Message> {
+        let mut tasks = Vec::new();
 
         match action {
             Action::CloseView(id) => {
                 self.engine.remove_view(id);
+                self.loads.remove(&id);
                 self.urls.remove(&id);
                 self.titles.remove(&id);
 
@@ -248,35 +323,15 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 }
             }
             Action::CreateView(page_type) => {
-                let id = if let PageType::Url(url) = page_type {
-                    if !self.engine.handles_urls() {
-                        let id = self.engine.new_view(self.view_size, None);
-                        self.engine.goto(id, PageType::Url(url.clone()));
-
-                        #[cfg(any(feature = "litehtml", feature = "blitz"))]
-                        if let Some(mapper) = &self.action_mapper {
-                            tasks.push(common::fetch_html_task(
-                                id,
-                                url,
-                                mapper.clone(),
-                                Action::FetchComplete,
-                            ));
-                        } else {
-                            log::error!("{ON_ACTION_REQUIRED}");
-                        }
-
-                        #[cfg(not(any(feature = "litehtml", feature = "blitz")))]
-                        log::error!("{ON_ACTION_REQUIRED}");
-
-                        id
-                    } else {
-                        self.engine
-                            .new_view(self.view_size, Some(PageType::Url(url)))
-                    }
-                } else {
-                    self.engine.new_view(self.view_size, Some(page_type))
-                };
-
+                let (id, task) = common::create_view(
+                    &mut self.engine,
+                    &mut self.loads,
+                    self.view_size,
+                    page_type,
+                    &self.action_mapper,
+                    Action::FetchComplete,
+                );
+                tasks.push(task);
                 self.urls.insert(id, String::new());
                 self.titles.insert(id, String::new());
 
@@ -294,120 +349,52 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 self.engine.request_render(id);
             }
             Action::GoToUrl(id, url) => {
-                common::begin_navigation(
-                    &mut self.nav_epochs,
-                    &mut self.inflight_images,
-                    &mut self.fetched_images,
+                tasks.push(common::navigate(
+                    &mut self.engine,
+                    &mut self.loads,
                     id,
-                );
-                let url_str = url.to_string();
-                self.engine.goto(id, PageType::Url(url_str.clone()));
-
-                #[cfg(any(feature = "litehtml", feature = "blitz"))]
-                if !self.engine.handles_urls() {
-                    if let Some(mapper) = &self.action_mapper {
-                        tasks.push(common::fetch_html_task(
-                            id,
-                            url_str,
-                            mapper.clone(),
-                            Action::FetchComplete,
-                        ));
-                    } else {
-                        log::error!("{ON_ACTION_REQUIRED}");
-                    }
-                }
-
-                #[cfg(not(any(feature = "litehtml", feature = "blitz")))]
-                if !self.engine.handles_urls() {
-                    log::error!("{ON_ACTION_REQUIRED}");
-                }
-
+                    url.into(),
+                    &self.action_mapper,
+                    Action::FetchComplete,
+                ));
                 self.engine.request_render(id);
             }
             Action::Refresh(id) => {
-                self.engine.refresh(id);
+                tasks.push(common::refresh(
+                    &mut self.engine,
+                    &mut self.loads,
+                    id,
+                    &self.action_mapper,
+                    Action::FetchComplete,
+                ));
                 self.engine.request_render(id);
             }
             Action::SendKeyboardEvent(id, event) => {
+                let copy = common::is_copy(&event);
                 self.engine.handle_keyboard_event(id, event);
+                if copy {
+                    tasks.push(self.copy_selection(id));
+                }
+                tasks.push(self.follow_link(id));
                 self.engine.request_render(id);
             }
             Action::SendMouseEvent(id, event, point) => {
                 self.engine.handle_mouse_event(id, point, event);
-
-                if let Some(href) = self.engine.take_anchor_click(id) {
-                    let current = self.engine.get_url(id);
-                    match common::resolve_anchor_click(&href, &current) {
-                        Some(common::AnchorTarget::Fragment(fragment)) => {
-                            self.engine.scroll_to_fragment(id, &fragment);
-                        }
-                        Some(common::AnchorTarget::Navigate(resolved)) => {
-                            tasks.push(self.update(Action::GoToUrl(id, resolved)));
-                        }
-                        None => {}
-                    }
-                }
-
+                tasks.push(self.follow_link(id));
                 return Task::batch(tasks);
             }
             Action::Update(id) => {
                 self.engine.update();
 
-                let observed = self.scale_observer.load(Ordering::Relaxed);
-                if observed != 0 {
-                    self.set_scale_factor(f32::from_bits(observed));
-                }
-
                 self.engine.request_render(id);
-
-                if self.inflight_images == 0 {
-                    self.engine.flush_staged_images(id, self.view_size);
-                }
-
-                #[cfg(any(feature = "litehtml", feature = "blitz"))]
-                if let Some(mapper) = &self.action_mapper {
-                    common::dispatch_image_fetches(
-                        &mut self.engine,
-                        &self.nav_epochs,
-                        &mut self.fetched_images,
-                        &mut self.inflight_images,
-                        mapper,
-                        Action::ImageFetchComplete,
-                        &mut tasks,
-                    );
-                }
-
+                tasks.push(self.update_images());
                 return Task::batch(tasks);
             }
             Action::UpdateAll => {
                 self.engine.update();
 
-                let observed = self.scale_observer.load(Ordering::Relaxed);
-                if observed != 0 {
-                    self.set_scale_factor(f32::from_bits(observed));
-                }
-
-                if self.inflight_images == 0 {
-                    for id in self.engine.view_ids() {
-                        self.engine.flush_staged_images(id, self.view_size);
-                    }
-                }
-
                 self.engine.render();
-
-                #[cfg(any(feature = "litehtml", feature = "blitz"))]
-                if let Some(mapper) = &self.action_mapper {
-                    common::dispatch_image_fetches(
-                        &mut self.engine,
-                        &self.nav_epochs,
-                        &mut self.fetched_images,
-                        &mut self.inflight_images,
-                        mapper,
-                        Action::ImageFetchComplete,
-                        &mut tasks,
-                    );
-                }
-
+                tasks.push(self.update_images());
                 return Task::batch(tasks);
             }
             Action::Resize(size) => {
@@ -422,34 +409,35 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 return Task::batch(tasks);
             }
             Action::CopySelection(id) => {
-                if let Some(text) = self.engine.get_selected_text(id) {
-                    if let Some(on_copy) = &self.on_copy {
-                        tasks.push(Task::done((on_copy)(text)));
-                    }
-                }
-                return Task::batch(tasks);
+                return self.copy_selection(id);
             }
-            Action::FetchComplete(view_id, url, result) => {
-                if !common::handle_fetch_complete(&mut self.engine, view_id, &url, result) {
+            Action::FetchComplete(view_id, url, result, epoch) => {
+                if !common::commit(
+                    &mut self.engine,
+                    &mut self.loads,
+                    view_id,
+                    url,
+                    result,
+                    epoch,
+                ) {
                     return Task::batch(tasks);
                 }
                 self.engine.request_render(view_id);
             }
             Action::ImageFetchComplete(view_id, src, result, redraw_on_ready, epoch) => {
-                common::handle_image_fetch_complete(
+                common::stage_image(
                     &mut self.engine,
-                    &self.nav_epochs,
-                    &mut self.inflight_images,
+                    &mut self.loads,
                     view_id,
                     &src,
-                    &result,
+                    result,
                     redraw_on_ready,
                     epoch,
                 );
                 return Task::batch(tasks);
             }
             Action::SetScaleFactor(f) => {
-                self.set_scale_factor(f);
+                self.set_scale_factor(common::detected_scale(&self.scale_observer, f));
             }
         };
 
@@ -467,360 +455,49 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     }
 
     /// Like a normal `view()` method in iced, but takes an id of the desired view
+    ///
+    /// A click inside gives the view the keyboard focus, a click outside takes it away. Focus set
+    /// with iced's own operations, such as `iced::widget::operation::focus`, doesn't reach the
+    /// view: it keeps the focus while a text input gets it too, and keys go to both.
+    ///
+    /// Pages without a background are shown on white.
     pub fn view<'a, T: 'a>(&'a self, id: usize) -> Element<'a, Action, T> {
-        let content_height = self.engine.get_content_height(id);
-
-        if content_height > 0.0 {
-            WebViewWidget::new(
-                id,
-                self.view_size,
-                self.engine.get_view(id),
-                self.engine.get_cursor(id),
-                self.engine.get_selection_rects(id),
-                self.engine.get_scroll_y(id),
-                content_height,
-            )
-            .into()
-        } else {
-            #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-            {
-                let program = AdvancedShaderProgram::new(
-                    id,
-                    self.engine.get_view(id),
-                    self.engine.get_cursor(id),
-                    self.scale_observer.clone(),
-                );
-                #[cfg(feature = "blitz")]
-                let program = program.with_gpu_frame(self.engine.gpu_frame(id));
-                shader::Shader::new(program)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            }
-            #[cfg(not(any(feature = "servo", feature = "cef", feature = "blitz")))]
-            {
-                WebViewWidget::new(
-                    id,
-                    self.view_size,
-                    self.engine.get_view(id),
-                    self.engine.get_cursor(id),
-                    self.engine.get_selection_rects(id),
-                    0.0,
-                    0.0,
-                )
-                .into()
-            }
-        }
-    }
-}
-
-#[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-struct AdvancedShaderProgram<'a> {
-    view_id: ViewId,
-    image_info: &'a ImageInfo,
-    cursor: Interaction,
-    scale_observer: Arc<AtomicU32>,
-    #[cfg(feature = "blitz")]
-    gpu_frame: Option<crate::engines::GpuFrameHandle>,
-}
-
-#[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-impl<'a> AdvancedShaderProgram<'a> {
-    fn new(
-        view_id: ViewId,
-        image_info: &'a ImageInfo,
-        cursor: Interaction,
-        scale_observer: Arc<AtomicU32>,
-    ) -> Self {
-        Self {
-            view_id,
-            image_info,
-            cursor,
-            scale_observer,
-            #[cfg(feature = "blitz")]
-            gpu_frame: None,
-        }
-    }
-
-    #[cfg(feature = "blitz")]
-    fn with_gpu_frame(mut self, handle: Option<crate::engines::GpuFrameHandle>) -> Self {
-        self.gpu_frame = handle;
-        self
-    }
-}
-
-#[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-#[derive(Default)]
-struct AdvancedShaderState {
-    bounds: Size<u32>,
-}
-
-#[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-impl<'a> shader::Program<Action> for AdvancedShaderProgram<'a> {
-    type State = AdvancedShaderState;
-    type Primitive = WebViewPrimitive;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<shader::Action<Action>> {
-        let size = Size::new(bounds.width.round() as u32, bounds.height.round() as u32);
-        if state.bounds != size {
-            state.bounds = size;
-            return Some(shader::Action::publish(Action::Resize(size)));
-        }
-
-        match event {
-            Event::Keyboard(event) => {
-                if let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(c),
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if modifiers.command() && c.as_str() == "c" {
-                        return Some(shader::Action::publish(Action::CopySelection(self.view_id)));
-                    }
-                }
-                Some(shader::Action::publish(Action::SendKeyboardEvent(
-                    self.view_id,
-                    event.clone(),
-                )))
-            }
-            Event::Mouse(event) => {
-                if let Some(point) = cursor.position_in(bounds) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        self.view_id,
-                        *event,
-                        point,
-                    )))
-                } else if matches!(event, mouse::Event::CursorLeft) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        self.view_id,
-                        *event,
-                        Point::ORIGIN,
-                    )))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        _cursor: mouse::Cursor,
-        _bounds: Rectangle,
-    ) -> Self::Primitive {
-        WebViewPrimitive {
-            pixels: self.image_info.pixels(),
-            width: self.image_info.image_width(),
-            height: self.image_info.image_height(),
-            scale_observer: self.scale_observer.clone(),
-            #[cfg(feature = "blitz")]
-            gpu_frame: self.gpu_frame.clone(),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Self::State,
-        _bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Interaction {
-        self.cursor
-    }
-}
-
-struct WebViewWidget<'a> {
-    id: ViewId,
-    bounds: Size<u32>,
-    handle: core_image::Handle,
-    cursor: Interaction,
-    selection_rects: &'a [[f32; 4]],
-    scroll_y: f32,
-    content_height: f32,
-}
-
-impl<'a> WebViewWidget<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        id: ViewId,
-        bounds: Size<u32>,
-        image: &ImageInfo,
-        cursor: Interaction,
-        selection_rects: &'a [[f32; 4]],
-        scroll_y: f32,
-        content_height: f32,
-    ) -> Self {
-        Self {
+        widget::view(
+            &self.engine,
             id,
-            bounds,
-            handle: image.as_handle(),
-            cursor,
-            selection_rects,
-            scroll_y,
-            content_height,
-        }
+            self.view_size,
+            self.scale_factor,
+            &self.scale_observer,
+            move |event| match event {
+                ViewEvent::Resize(size) => Action::Resize(size),
+                ViewEvent::Scale(scale) => Action::SetScaleFactor(scale),
+                ViewEvent::Keyboard(event) => Action::SendKeyboardEvent(id, event),
+                ViewEvent::Mouse(event, point) => Action::SendMouseEvent(id, event, point),
+            },
+        )
     }
 }
 
-impl<'a, Renderer, Theme> Widget<Action, Theme, Renderer> for WebViewWidget<'a>
-where
-    Renderer: iced::advanced::Renderer
-        + iced::advanced::image::Renderer<Handle = iced::advanced::image::Handle>,
-{
-    fn size(&self) -> Size<Length> {
-        Size {
-            width: Length::Fill,
-            height: Length::Fill,
-        }
-    }
-
-    fn layout(
-        &mut self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::Node::new(limits.max())
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-
-        if self.content_height > 0.0 {
-            // Draw rect is in logical coords; iced scales it to physical by the
-            // window scale factor, matching the physically-sized pixel buffer.
-            // content_height and scroll_y are logical — no scale applied here.
-            renderer.with_layer(bounds, |renderer| {
-                let image_bounds = Rectangle {
-                    x: bounds.x,
-                    y: bounds.y - self.scroll_y,
-                    width: bounds.width,
-                    height: self.content_height,
-                };
-                renderer.draw_image(
-                    core_image::Image::new(self.handle.clone())
-                        .filter_method(core_image::FilterMethod::Nearest),
-                    image_bounds,
-                    *viewport,
-                );
-            });
-        } else {
-            renderer.draw_image(
-                core_image::Image::new(self.handle.clone())
-                    .filter_method(core_image::FilterMethod::Nearest),
-                bounds,
-                *viewport,
-            );
-        }
-
-        if !self.selection_rects.is_empty() {
-            let rects = self.selection_rects;
-            let scroll_y = self.scroll_y;
-            renderer.with_layer(bounds, |renderer| {
-                let highlight = iced::Color::from_rgba(0.26, 0.52, 0.96, 0.3);
-                for rect in rects {
-                    let quad_bounds = Rectangle {
-                        x: bounds.x + rect[0],
-                        y: bounds.y + rect[1] - scroll_y,
-                        width: rect[2],
-                        height: rect[3],
-                    };
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: quad_bounds,
-                            ..renderer::Quad::default()
-                        },
-                        highlight,
-                    );
-                }
-            });
-        }
-    }
-
-    fn update(
-        &mut self,
-        _state: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _renderer: &Renderer,
-        shell: &mut Shell<'_, Action>,
-        _viewport: &Rectangle,
-    ) {
-        let size = Size::new(
-            layout.bounds().width.round() as u32,
-            layout.bounds().height.round() as u32,
-        );
-        if self.bounds != size {
-            self.bounds = size;
-            shell.publish(Action::Resize(size));
-        }
-
-        match event {
-            Event::Keyboard(event) => {
-                if let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(c),
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if modifiers.command() && c.as_str() == "c" {
-                        shell.publish(Action::CopySelection(self.id));
-                    }
-                }
-                shell.publish(Action::SendKeyboardEvent(self.id, event.clone()));
-            }
-            Event::Mouse(event) => {
-                if let Some(point) = cursor.position_in(layout.bounds()) {
-                    shell.publish(Action::SendMouseEvent(self.id, *event, point));
-                } else if matches!(event, mouse::Event::CursorLeft) {
-                    shell.publish(Action::SendMouseEvent(self.id, *event, Point::ORIGIN));
-                }
-            }
-            _ => (),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-        _renderer: &Renderer,
-    ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
-            self.cursor
-        } else {
-            mouse::Interaction::Idle
-        }
+#[cfg(feature = "litehtml")]
+impl<Message: Send + Clone + 'static> WebView<crate::engines::litehtml::Litehtml, Message> {
+    /// Yields [`Action::UpdateAll`] while a view has something to render or images to load, and
+    /// nothing once all are settled. Use it instead of a timer.
+    pub fn subscription(&self) -> Subscription<Action> {
+        let rates = self.urls.keys().filter_map(|&id| self.engine.tick(id));
+        rates.min().map_or_else(Subscription::none, |rate| {
+            time::every(rate).map(|_| Action::UpdateAll)
+        })
     }
 }
 
-impl<'a, Message: 'a, Renderer, Theme> From<WebViewWidget<'a>>
-    for Element<'a, Message, Theme, Renderer>
-where
-    Renderer: advanced::Renderer + advanced::image::Renderer<Handle = advanced::image::Handle>,
-    WebViewWidget<'a>: Widget<Message, Theme, Renderer>,
-{
-    fn from(widget: WebViewWidget<'a>) -> Self {
-        Self::new(widget)
+#[cfg(feature = "blitz")]
+impl<Message: Send + Clone + 'static> WebView<crate::engines::blitz::Blitz, Message> {
+    /// Yields [`Action::UpdateAll`] while a view renders, loads or animates, and nothing once
+    /// all are settled. Use it instead of a timer.
+    pub fn subscription(&self) -> Subscription<Action> {
+        let rates = self.urls.keys().filter_map(|&id| self.engine.tick(id));
+        rates.min().map_or_else(Subscription::none, |rate| {
+            time::every(rate).map(|_| Action::UpdateAll)
+        })
     }
 }

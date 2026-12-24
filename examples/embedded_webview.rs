@@ -1,12 +1,12 @@
 use iced::{
     widget::{button, column, container, row, text},
-    Element, Length, Subscription, Task,
+    Element, Length, Subscription, Task, Widget,
 };
 use iced_webview::{Action, PageType, WebView};
 
-#[cfg(not(feature = "servo"))]
+#[cfg(feature = "cef")]
 use iced::time;
-#[cfg(not(feature = "servo"))]
+#[cfg(feature = "cef")]
 use std::time::Duration;
 
 #[cfg(feature = "cef")]
@@ -129,22 +129,25 @@ impl App {
 
         if self.show_webview {
             if let Some(current_view) = self.current_view {
-                column = column.push(column![
-                    text(format!("view index: {}", current_view)),
-                    self.webview.view().map(Message::WebView),
-                    text(format!("Url: {:?}", self.webview_url)),
-                ]);
+                column = column.push(
+                    column![
+                        text(format!("view index: {}", current_view)),
+                        self.webview.view().map(Message::WebView),
+                        text(format!("Url: {:?}", self.webview_url)),
+                    ]
+                    .boxed(),
+                );
             }
         }
-        column.into()
+        column.boxed()
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        #[cfg(feature = "servo")]
+        #[cfg(not(feature = "cef"))]
         {
             self.webview.subscription().map(Message::WebView)
         }
-        #[cfg(not(feature = "servo"))]
+        #[cfg(feature = "cef")]
         {
             time::every(Duration::from_millis(10))
                 .map(|_| Action::Update)

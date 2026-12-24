@@ -1,9 +1,9 @@
-use iced::{Element, Subscription, Task};
+use iced::{Element, Subscription, Task, Widget};
 use iced_webview::{Action, PageType, WebView};
 
-#[cfg(not(feature = "servo"))]
+#[cfg(feature = "cef")]
 use iced::time;
-#[cfg(not(feature = "servo"))]
+#[cfg(feature = "cef")]
 use std::time::Duration;
 
 #[cfg(feature = "cef")]
@@ -73,18 +73,18 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         if self.ready {
-            self.webview.view().map(Message::WebView)
+            self.webview.view().map(Message::WebView).boxed()
         } else {
-            iced::widget::text("Loading...").into()
+            iced::widget::text("Loading...").boxed()
         }
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        #[cfg(feature = "servo")]
+        #[cfg(not(feature = "cef"))]
         {
             self.webview.subscription().map(Message::WebView)
         }
-        #[cfg(not(feature = "servo"))]
+        #[cfg(feature = "cef")]
         {
             time::every(Duration::from_millis(10))
                 .map(|_| Action::Update)

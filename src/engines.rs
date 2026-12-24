@@ -8,8 +8,7 @@ use iced::mouse::{self, Interaction};
 use iced::Point;
 use iced::Size;
 
-/// A blitz-painted scene ready for direct GPU rasterization via iced's wgpu
-/// device. Replaces the CPU pixel readback of the legacy `ImageInfo` path.
+/// A scene painted by Blitz, which the shader widget draws on iced's wgpu device.
 #[cfg(feature = "blitz")]
 pub struct GpuFrame {
     pub scene: vello::Scene,
@@ -18,9 +17,12 @@ pub struct GpuFrame {
 }
 
 /// Shared slot used by blitz to publish a freshly painted scene and by the
-/// shader pipeline to consume it. Single-producer/single-consumer.
+/// shader pipeline to read it. A scene stays until the next one replaces it.
 #[cfg(feature = "blitz")]
 pub type GpuFrameHandle = Arc<Mutex<Option<GpuFrame>>>;
+
+#[cfg(any(feature = "blitz", feature = "servo"))]
+mod keys;
 
 mod view_manager;
 pub use view_manager::ViewManager;
@@ -28,6 +30,8 @@ pub use view_manager::ViewManager;
 /// A Blitz implementation of Engine (Stylo + Taffy + Vello)
 #[cfg(feature = "blitz")]
 pub mod blitz;
+#[cfg(feature = "blitz")]
+mod blitz_net;
 
 /// A litehtml implementation of Engine for HTML rendering
 #[cfg(feature = "litehtml")]
@@ -44,9 +48,10 @@ pub mod cef_engine;
 /// Creation of new pages to be of a html type or a url
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum PageType {
-    /// Allows visiting Url web pages
+    /// The page at a URL. litehtml and Blitz load http(s) only, and need `on_action`.
     Url(String),
-    /// Allows custom html web pages
+    /// HTML from the app. Its size isn't limited, see the crate documentation. litehtml loads its
+    /// images, but not the stylesheets it links to or imports.
     Html(String),
 }
 
@@ -62,8 +67,11 @@ pub enum PixelFormat {
 /// Only used by advanced to get views, basic simply uses u32
 pub type ViewId = usize;
 
+/// How often `subscription()` updates a view that has something to draw.
+#[cfg(any(feature = "litehtml", feature = "blitz"))]
+const FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(16);
+
 /// Trait to handle multiple browser engines
-/// Currently only supports cpu renders via pixel_buffer
 /// Passing a View id that does not exist is handled gracefully (no-op / defaults)
 pub trait Engine {
     /// Used to do work in the actual browser engine
@@ -120,7 +128,7 @@ pub trait Engine {
     fn get_title(&self, id: ViewId) -> String;
     /// Gets current cursor status from view
     fn get_cursor(&self, id: ViewId) -> Interaction;
-    /// Gets CPU-rendered webview
+    /// Gets the frame drawn on the CPU. Blitz draws on the GPU and returns a 1x1 image.
     fn get_view(&self, id: ViewId) -> &ImageInfo;
 
     /// Current vertical scroll offset (logical pixels).
@@ -139,13 +147,13 @@ pub trait Engine {
     }
 
     /// Selection highlight rectangles for overlay rendering.
-    /// Returns `[x, y, width, height]` in logical coordinates, scroll-adjusted.
+    /// Returns `[x, y, width, height]` in logical coordinates of the document.
     fn get_selection_rects(&self, _id: ViewId) -> &[[f32; 4]] {
         &[]
     }
 
     /// Take the last anchor click URL from a view, if any.
-    /// Called after mouse events to detect link navigation.
+    /// Called after mouse and keyboard events to detect link navigation.
     fn take_anchor_click(&mut self, _id: ViewId) -> Option<String> {
         None
     }
@@ -168,6 +176,25 @@ pub trait Engine {
     /// resolve stylesheets without network access during parsing.
     fn set_css_cache(&mut self, _id: ViewId, _cache: HashMap<String, String>) {}
 
+    /// Turn loading of remote images, stylesheets and other resources of a page on or off.
+    /// Returns whether the engine enforces it.
+    ///
+    /// Once it's off, `take_pending_images` returns nothing.
+    fn set_remote_content(&mut self, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Whether the webview layer fetches a page's stylesheets and images. `false` for engines
+    /// that fetch them on their own, and while remote content is off.
+    #[doc(hidden)]
+    fn prefetches_css(&self) -> bool {
+        true
+    }
+
+    /// The webview layer starts fetching a page for this view, to show it with `goto` later.
+    #[doc(hidden)]
+    fn page_requested(&mut self, _id: ViewId) {}
+
     /// Inject fetched image bytes into a view's container, keyed by the
     /// raw `src` value from the HTML. When `redraw_on_ready` is true, the
     /// image doesn't affect layout (CSS background or `<img>` with explicit
@@ -182,8 +209,8 @@ pub trait Engine {
     }
 
     /// Flush all staged images into the document and redraw.
-    /// Called when all in-flight image fetches have completed so the
-    /// full batch is processed in a single redraw.
+    /// Called when a view's last image fetch has completed, or a second
+    /// after its first image arrived, so a batch needs a single redraw.
     fn flush_staged_images(&mut self, _id: ViewId, _size: Size<u32>) {}
 
     /// Return all active view IDs.
@@ -192,7 +219,8 @@ pub trait Engine {
     }
 
     /// GPU-direct paint hook for blitz. When `Some`, the widget renders the
-    /// scene with iced's wgpu device and ignores `get_view().pixels()`.
+    /// scene with iced's wgpu device and ignores the pixels of `get_view()`.
+    /// Every new scene needs a new [`ImageInfo`] there, or it isn't rendered.
     #[cfg(feature = "blitz")]
     fn gpu_frame(&self, _id: ViewId) -> Option<GpuFrameHandle> {
         None

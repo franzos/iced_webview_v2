@@ -1,36 +1,69 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 
-use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager};
+use super::blitz_net::{embeds_images, Provider};
+use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager, FRAME_TIME};
 use crate::ImageInfo;
 
 use anyrender_vello::VelloScenePainter;
-use blitz_dom::{Document, DocumentConfig};
-use blitz_html::HtmlDocument;
-use blitz_net::Provider;
+use blitz_dom::{BaseDocument, Document, DocumentConfig, DocumentMutator, NodeId};
+use blitz_html::DocumentHtmlParser;
 use blitz_paint::paint_scene;
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, KeyState,
-    MouseEventButton, MouseEventButtons, PointerCoords, PointerDetails, UiEvent,
+    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
+    BlitzWheelPhase, BlitzWheelSource, KeyState, MouseEventButton, MouseEventButtons,
+    PointerCoords, PointerDetails, UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
-use blitz_traits::net::NetProvider;
+use blitz_traits::net::{Method, NetProvider};
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
+use blitz_traits::time::Timestamp;
 use cursor_icon::CursorIcon;
-use keyboard_types::Modifiers;
-use smol_str::SmolStr;
+use html5ever::tendril::TendrilSink;
+use html5ever::tree_builder::{Tracer, TreeBuilderOpts};
+use html5ever::ParseOpts;
+use keyboard_types::{Key, Modifiers};
+use url::Url;
+
+/// Styling, layout and painting recurse. Grids need the most stack, 4.5 KB per level.
+const MAX_DEPTH: usize = 256;
+
+/// How often `subscription()` looks for finished requests.
+const LOADING_TIME: Duration = Duration::from_millis(100);
+
+/// Layout takes about 4 seconds for this many in an optimized build.
+const MAX_ELEMENTS: usize = 100_000;
+
+const PARSE_TIME: Duration = Duration::from_secs(2);
+
+/// Small enough that one chunk of nested tags doesn't overflow the stack while it is parsed.
+const PARSE_CHUNK: usize = 4 * 1024;
+
+const TOO_COMPLEX: &str = "<title>Failed to load</title><h1>Failed to load</h1>\
+                        <p>This page is too complex to display.</p>";
+
+/// The time on the clock all documents share. Without it, any two clicks on the same spot
+/// would count as a double click.
+fn now() -> Timestamp {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    Timestamp::from_duration(START.elapsed())
+}
 
 /// Captures link clicks from the Blitz document.
 struct LinkCapture(Arc<Mutex<Option<String>>>);
 
 impl NavigationProvider for LinkCapture {
     fn navigate_to(&self, options: NavigationOptions) {
-        *self.0.lock().unwrap() = Some(options.url.to_string());
+        // A link is followed with GET, so a form sent with POST would lose its content.
+        if options.method == Method::GET {
+            *self.0.lock().unwrap() = Some(options.url.to_string());
+        }
     }
 }
 
@@ -51,14 +84,21 @@ impl ShellProvider for WebviewShell {
 }
 
 struct BlitzView {
-    document: Option<HtmlDocument>,
-    net_provider: Arc<dyn NetProvider>,
+    document: Option<BaseDocument>,
+    /// The source of the document, for `refresh`.
+    html: String,
+    net: Arc<Provider>,
+    /// Whether remote content was on when the page being fetched was requested.
+    pending_remote: bool,
+    /// Where to scroll to once the page has a layout.
+    fragment: Option<String>,
     nav_capture: Arc<Mutex<Option<String>>>,
     cursor_icon: Arc<Mutex<CursorIcon>>,
     redraw_requested: Arc<AtomicBool>,
     url: String,
     title: String,
     cursor: Interaction,
+    /// Holds no pixels, see `render_view`.
     last_frame: ImageInfo,
     /// Scene published to the shader pipeline. Replaces the CPU pixel readback.
     gpu_frame: GpuFrameHandle,
@@ -66,26 +106,68 @@ struct BlitzView {
     /// Tracked across CursorMoved events so PointerMove dispatches carry
     /// accurate button state — Blitz uses it to detect drag-selection.
     mouse_buttons: MouseEventButtons,
-    /// Deadline for draining resources after goto(). blitz_net fetches
-    /// sub-resources (images, CSS) asynchronously; we need to call resolve()
-    /// periodically to pick them up. Once the deadline passes we stop
-    /// polling (resolve is expensive for large documents).
-    resource_deadline: Option<Instant>,
-    /// Last time resolve() ran during the drain phase.
-    last_resolve: Instant,
     size: Size<u32>,
     scale: f32,
+}
+
+impl Drop for BlitzView {
+    fn drop(&mut self) {
+        self.net.block_remote();
+    }
 }
 
 /// HTML rendering engine backed by Blitz (Stylo + Taffy + Vello).
 ///
 /// Supports modern CSS (flexbox, grid, Firefox CSS engine via Stylo),
-/// but no JavaScript. Builds a `vello::Scene` per frame which the shader
-/// widget rasterizes directly using iced's wgpu device — no CPU readback.
+/// but no floats and no JavaScript. Builds a `vello::Scene` per frame, which the shader
+/// widget draws on iced's wgpu device. It needs iced's `wgpu` renderer.
+///
+/// Images, stylesheets and fonts load over http(s) and from `data:` URLs, up to 512 requests and
+/// 64 MB per page. While remote content is off, only `data:` URLs load.
+///
+/// ## Input
+///
+/// Keys go to the text field that has the focus, and Tab moves it. They don't scroll the page.
+/// There is no clipboard: pasting and cutting do nothing, and `on_copy` gets the text selected on
+/// the page. Submitting a form follows a link if its method is GET, otherwise it does nothing.
+///
+/// ## Nesting
+///
+/// A page with more than 256 nested elements shows a notice instead. Up to there, 2 MB of stack
+/// are enough if the dependencies are optimized. Without optimization, 8 MB can overflow, so set
+/// this in the app's `Cargo.toml`:
+///
+/// ```toml
+/// [profile.dev.package."*"]
+/// opt-level = "s"
+/// ```
+///
+/// The main thread on Windows has 1 MB of stack, which nested grids can still overflow.
+///
+/// ## Color scheme
+///
+/// `prefers-color-scheme` follows the environment variable `ICED_WEBVIEW_COLOR_SCHEME` (`dark` or
+/// `light`), or else a `GTK_THEME` with `dark` in its name. It's read when the engine is created.
 pub struct Blitz {
     views: ViewManager<BlitzView>,
     scale_factor: f32,
     color_scheme: ColorScheme,
+    remote_content: bool,
+}
+
+impl Blitz {
+    /// How often a view needs an update, `None` if it's settled.
+    pub(crate) fn tick(&self, id: ViewId) -> Option<Duration> {
+        let view = self.views.get(id)?;
+        // Read before the redraw flag, which a request sets before it ends.
+        let loading = view.net.is_busy();
+        let animating = view.document.as_ref().is_some_and(|doc| doc.is_animating());
+        if view.needs_render || animating || view.redraw_requested.load(Ordering::Acquire) {
+            Some(FRAME_TIME)
+        } else {
+            loading.then_some(LOADING_TIME)
+        }
+    }
 }
 
 fn detect_color_scheme() -> ColorScheme {
@@ -109,6 +191,7 @@ impl Default for Blitz {
             views: ViewManager::default(),
             scale_factor: 1.0,
             color_scheme: detect_color_scheme(),
+            remote_content: true,
         }
     }
 }
@@ -130,114 +213,214 @@ fn cursor_icon_to_interaction(icon: CursorIcon) -> Interaction {
     }
 }
 
-/// Create a new net provider for sub-resource fetching.
-fn new_net_provider() -> Arc<dyn NetProvider> {
-    Provider::shared(None)
+/// Rounded up, or a view at a fractional position lacks its last column.
+fn physical_size(size: Size<u32>, scale: f32) -> (u32, u32) {
+    let physical = |side: u32| (side as f32 * scale).ceil() as u32;
+    (physical(size.width), physical(size.height))
 }
 
-/// Parse HTML into a Blitz document with the given configuration.
-#[allow(clippy::too_many_arguments)]
-fn create_document(
-    html: &str,
-    base_url: &str,
-    net: &Arc<dyn NetProvider>,
-    nav: &Arc<LinkCapture>,
-    shell: &Arc<WebviewShell>,
-    size: Size<u32>,
-    scale: f32,
-    color_scheme: ColorScheme,
-) -> HtmlDocument {
-    let phys_w = (size.width as f32 * scale).round() as u32;
-    let phys_h = (size.height as f32 * scale).round() as u32;
+/// A mouse event at a point relative to the view.
+fn pointer_event(
+    doc: &BaseDocument,
+    point: Point,
+    button: MouseEventButton,
+    buttons: MouseEventButtons,
+) -> BlitzPointerEvent {
+    let scroll = doc.viewport_scroll();
+    BlitzPointerEvent {
+        id: BlitzPointerId::MOUSE,
+        is_primary: true,
+        coords: PointerCoords {
+            page_x: point.x + scroll.x as f32,
+            page_y: point.y + scroll.y as f32,
+            screen_x: point.x,
+            screen_y: point.y,
+            client_x: point.x,
+            client_y: point.y,
+        },
+        button,
+        buttons,
+        mods: Modifiers::empty(),
+        details: PointerDetails::default(),
+        element: Default::default(),
+        active_pointers: Default::default(),
+    }
+}
+
+/// Counts the open and the formatting elements of the parser. A page has at most as many of
+/// each as it is deep.
+#[derive(Default)]
+struct OpenElements(Cell<usize>);
+
+impl Tracer for OpenElements {
+    type Handle = NodeId;
+
+    fn trace_handle(&self, _: &NodeId) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// Parse a page until it ends, the time is up, or it is certainly too deep. Always as HTML, like
+/// a browser does with `text/html`, while blitz-html parses mails with an XHTML doctype as XML.
+fn parse(mutator: &mut DocumentMutator, mut html: &str, time: Duration) {
+    // The options of blitz-html.
+    let options = ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            drop_doctype: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut parser = html5ever::parse_document(DocumentHtmlParser::new(mutator), options);
+    loop {
+        let (chunk, rest) = html.split_at(html.floor_char_boundary(PARSE_CHUNK));
+        parser.process(chunk.into());
+        html = rest;
+        let open = OpenElements::default();
+        parser.tokenizer.sink.trace_handles(&open);
+        if html.is_empty() || open.0.get() > 3 * MAX_DEPTH {
+            break;
+        }
+        if start.elapsed() > time {
+            log::warn!("blitz: page cut off, {} bytes left to parse", html.len());
+            break;
+        }
+    }
+    parser.finish();
+}
+
+/// The inline SVGs of a page, or `None` if it's nested too deeply or has too many elements.
+fn check_elements(doc: &BaseDocument) -> Option<Vec<NodeId>> {
+    let mut svgs = Vec::new();
+    let mut elements = 0;
+    let mut stack = vec![(doc.root_node(), 0, false)];
+    while let Some((node, depth, in_svg)) = stack.pop() {
+        elements += 1;
+        if depth > MAX_DEPTH || elements > MAX_ELEMENTS {
+            return None;
+        }
+        let name = node
+            .element_data()
+            .map(|element| element.name.local.as_ref());
+        let is_svg = name == Some("svg");
+        if is_svg && !in_svg {
+            svgs.push(node.id);
+        }
+        let children = node.children.iter().filter_map(|id| doc.get_node(*id));
+        let children = children.filter(|child| child.is_element());
+        stack.extend(children.map(|child| (child, depth + 1, in_svg || is_svg)));
+    }
+    Some(svgs)
+}
+
+/// Parse the HTML of a view into a document.
+fn create_document(view: &BlitzView, color_scheme: ColorScheme) -> BaseDocument {
+    let (phys_w, phys_h) = physical_size(view.size, view.scale);
 
     let config = DocumentConfig {
-        base_url: if base_url.is_empty() {
-            None
-        } else {
-            Some(base_url.to_string())
-        },
-        net_provider: Some(Arc::clone(net)),
-        navigation_provider: Some(Arc::clone(nav) as Arc<dyn NavigationProvider>),
-        shell_provider: Some(Arc::clone(shell) as Arc<dyn ShellProvider>),
-        viewport: Some(Viewport::new(phys_w, phys_h, scale, color_scheme)),
+        base_url: (!view.url.is_empty()).then(|| view.url.clone()),
+        net_provider: Some(Arc::clone(&view.net) as Arc<dyn NetProvider>),
+        navigation_provider: Some(Arc::new(LinkCapture(Arc::clone(&view.nav_capture)))),
+        shell_provider: Some(Arc::new(WebviewShell {
+            cursor: Arc::clone(&view.cursor_icon),
+            redraw_requested: Arc::clone(&view.redraw_requested),
+        })),
+        viewport: Some(Viewport::new(phys_w, phys_h, view.scale, color_scheme)),
+        time_origin: now(),
         ..Default::default()
     };
 
-    let mut doc = HtmlDocument::from_html(html, config);
-    doc.resolve(0.0);
+    let mut doc = BaseDocument::new(config);
+    let _styles = view.net.lock_styles();
+    parse(&mut doc.mutate(), &view.html, PARSE_TIME);
     doc
+}
+
+/// Show a page, and end the requests of the one before.
+fn load_html(view: &mut BlitzView, html: String, remote: bool, color_scheme: ColorScheme) {
+    view.net.block_remote();
+    let mut net = Provider::new(remote);
+    net.page = Url::parse(&view.url).ok();
+    view.net = Arc::new(net);
+    view.fragment = None;
+    view.html = html;
+    let mut doc = create_document(view, color_scheme);
+    let Some(svgs) = check_elements(&doc) else {
+        let html = std::mem::take(&mut view.html);
+        load_html(view, TOO_COMPLEX.to_string(), remote, color_scheme);
+        view.html = html;
+        return;
+    };
+    let styles = view.net.lock_styles();
+    for id in svgs {
+        let source = doc.get_node(id).map(|svg| svg.svg_source());
+        if source.is_some_and(|svg| embeds_images(&svg)) {
+            doc.mutate().remove_and_drop_all_children(id);
+        }
+    }
+    drop(styles);
+    view.title = document_title(&doc);
+    view.document = Some(doc);
+    view.needs_render = true;
+}
+
+/// Render a view if it changed or Blitz asked for it, as it does when a resource arrives.
+fn render_if_needed(view: &mut BlitzView) {
+    // Cleared first, so that what arrives during the render causes another one.
+    let requested = view.redraw_requested.swap(false, Ordering::AcqRel);
+    if requested || view.needs_render {
+        render_view(view);
+    }
 }
 
 /// Paint the visible viewport into a `vello::Scene` and publish it for the
 /// shader pipeline to rasterize on iced's wgpu device.
 fn render_view(view: &mut BlitzView) {
-    let w = view.size.width;
-    let h = view.size.height;
-
-    if w == 0 || h == 0 {
-        return;
-    }
-
-    let Some(doc) = view.document.as_mut() else {
-        view.needs_render = false;
-        return;
-    };
-
-    // Apply pending style/layout invalidation (e.g. :hover changes from
-    // recent pointer events) before painting. Without this, hover styles
-    // wouldn't appear until the next periodic resource resolve tick.
-    doc.resolve(0.0);
-
-    let scale = view.scale as f64;
-    let render_w = (w as f64 * scale).round() as u32;
-    let render_h = (h as f64 * scale).round() as u32;
-
-    if render_w == 0 || render_h == 0 {
-        view.needs_render = false;
+    view.needs_render = false;
+    let (width, height) = physical_size(view.size, view.scale);
+    if width == 0 || height == 0 {
         return;
     }
 
     let mut scene = vello::Scene::new();
-    {
+    if let Some(doc) = view.document.as_mut() {
+        // Applies loaded resources, hover styles, a new size and the state of animations.
+        let styles = view.net.lock_styles();
+        doc.resolve_and_settle(now(), None);
+        drop(styles);
+        if !doc.has_pending_critical_resources() {
+            if let Some(fragment) = view.fragment.take() {
+                doc.scroll_to_fragment(&fragment);
+            }
+        }
         let mut painter = VelloScenePainter::new(&mut scene);
-        paint_scene(&mut painter, doc, scale, render_w, render_h, 0, 0);
+        // From beta.8 on, the third argument is a zoom on top of the scale and has to be 1.0.
+        paint_scene(&mut painter, doc, view.scale as f64, width, height, 0, 0);
     }
 
     *view.gpu_frame.lock().unwrap() = Some(GpuFrame {
         scene,
-        width: render_w,
-        height: render_h,
+        width,
+        height,
     });
-    view.needs_render = false;
+    // Its generation tells the shader pipeline that there is a new scene.
+    view.last_frame = ImageInfo::blank(1, 1);
 }
-
-/// How long to keep draining resources after goto(), giving sub-resources
-/// ~30s to arrive.
-const RESOURCE_DRAIN_WINDOW: Duration = Duration::from_secs(30);
-
-/// Minimum interval between resolve() calls during the drain phase.
-/// resolve() is expensive (full Stylo + Taffy layout pass), so we throttle it.
-const RESOLVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Extract the `<title>` text. Blitz has no JavaScript, so the title is
 /// fixed once the document is parsed.
-fn document_title(doc: &HtmlDocument) -> String {
+fn document_title(doc: &BaseDocument) -> String {
     doc.find_title_node()
         .map(|node| node.text_content().trim().to_string())
         .unwrap_or_default()
 }
 
-/// Drain completed resource fetches and re-resolve the document.
-fn drain_and_resolve(view: &mut BlitzView) {
-    if let Some(ref mut doc) = view.document {
-        doc.resolve(0.0);
-    }
-}
-
 impl Engine for Blitz {
     /// Blitz cannot fetch the initial HTML page from a URL — the widget layer
     /// handles that via `fetch_html`. However, all sub-resource fetching
-    /// (images, CSS `@import`) is handled internally by `blitz_net::Provider`,
+    /// (images, stylesheets, fonts) is handled internally by its net provider,
     /// so the widget layer's image pipeline (`take_pending_images`,
     /// `load_image_from_bytes`) is not used. Returning `false` here is correct
     /// for its intended purpose: telling the widget layer to fetch page HTML.
@@ -245,104 +428,56 @@ impl Engine for Blitz {
         false
     }
 
+    fn prefetches_css(&self) -> bool {
+        false
+    }
+
     fn update(&mut self) {
         for view in self.views.values_mut() {
-            // Pick up Blitz's internal request_redraw signal (scroll, hover,
-            // resource arrival, IME, etc.) and convert it to a render request.
-            if view.redraw_requested.swap(false, Ordering::AcqRel) {
-                view.needs_render = true;
-            }
-            if let Some(deadline) = view.resource_deadline {
-                let now = Instant::now();
-                if now >= deadline {
-                    view.resource_deadline = None;
-                    drain_and_resolve(view);
-                    view.needs_render = true;
-                } else if now.duration_since(view.last_resolve) >= RESOLVE_INTERVAL {
-                    view.last_resolve = now;
-                    drain_and_resolve(view);
-                    view.needs_render = true;
-                }
-            }
+            // Blitz doesn't request redraws while animating.
+            view.needs_render |= view.document.as_ref().is_some_and(|doc| doc.is_animating());
         }
     }
 
     fn render(&mut self) {
-        for view in self.views.values_mut() {
-            if view.needs_render {
-                render_view(view);
-            }
-        }
+        self.views.values_mut().for_each(render_if_needed);
     }
 
     fn request_render(&mut self, id: ViewId) {
-        let Some(view) = self.views.get_mut(id) else {
-            return;
-        };
-        if view.needs_render {
-            render_view(view);
+        if let Some(view) = self.views.get_mut(id) {
+            render_if_needed(view);
         }
     }
 
     fn new_view(&mut self, size: Size<u32>, content: Option<PageType>) -> ViewId {
-        let w = size.width.max(1);
-        let h = size.height.max(1);
-        let size = Size::new(w, h);
-
-        let nav_capture = Arc::new(Mutex::new(None));
-        let cursor_icon = Arc::new(Mutex::new(CursorIcon::Default));
-        let redraw_requested = Arc::new(AtomicBool::new(false));
-        let net = new_net_provider();
-        let nav = Arc::new(LinkCapture(Arc::clone(&nav_capture)));
-        let shell = Arc::new(WebviewShell {
-            cursor: Arc::clone(&cursor_icon),
-            redraw_requested: Arc::clone(&redraw_requested),
-        });
-
-        let (html, url) = match &content {
-            Some(PageType::Html(html)) => (html.clone(), String::new()),
-            Some(PageType::Url(url)) => (String::new(), url.clone()),
-            None => (String::new(), String::new()),
-        };
-
-        let document = if !html.is_empty() {
-            Some(create_document(
-                &html,
-                &url,
-                &net,
-                &nav,
-                &shell,
-                size,
-                self.scale_factor,
-                self.color_scheme,
-            ))
-        } else {
-            None
-        };
-        let has_document = document.is_some();
-
-        let title = document.as_ref().map(document_title).unwrap_or_default();
-
         let mut view = BlitzView {
-            document,
-            net_provider: net,
-            nav_capture,
-            cursor_icon,
-            redraw_requested,
-            url,
-            title,
+            document: None,
+            html: String::new(),
+            net: Arc::new(Provider::new(self.remote_content)),
+            pending_remote: true,
+            fragment: None,
+            nav_capture: Arc::default(),
+            cursor_icon: Arc::new(Mutex::new(CursorIcon::Default)),
+            redraw_requested: Arc::default(),
+            url: String::new(),
+            title: String::new(),
             cursor: Interaction::Idle,
-            last_frame: ImageInfo::blank(w, h),
-            gpu_frame: Arc::new(Mutex::new(None)),
+            last_frame: ImageInfo::blank(1, 1),
+            gpu_frame: Arc::default(),
             needs_render: true,
             mouse_buttons: MouseEventButtons::None,
-            resource_deadline: has_document.then(|| Instant::now() + RESOURCE_DRAIN_WINDOW),
-            last_resolve: Instant::now(),
-            size,
+            size: Size::new(size.width.max(1), size.height.max(1)),
             scale: self.scale_factor,
         };
+        match content {
+            Some(PageType::Html(html)) => {
+                load_html(&mut view, html, self.remote_content, self.color_scheme);
+            }
+            Some(PageType::Url(url)) => view.url = url,
+            None => {}
+        }
 
-        render_view(&mut view);
+        render_if_needed(&mut view);
         self.views.insert(view)
     }
 
@@ -362,13 +497,7 @@ impl Engine for Blitz {
         for view in self.views.values_mut() {
             view.size = size;
             if let Some(ref mut doc) = view.document {
-                let scale = view.scale;
-                let phys_w = (size.width as f32 * scale).round() as u32;
-                let phys_h = (size.height as f32 * scale).round() as u32;
-                let mut vp = doc.viewport_mut();
-                vp.window_size = (phys_w, phys_h);
-                drop(vp);
-                doc.resolve(0.0);
+                doc.viewport_mut().window_size = physical_size(size, view.scale);
             }
             view.needs_render = true;
         }
@@ -382,13 +511,9 @@ impl Engine for Blitz {
         for view in self.views.values_mut() {
             view.scale = scale;
             if let Some(ref mut doc) = view.document {
-                let phys_w = (view.size.width as f32 * scale).round() as u32;
-                let phys_h = (view.size.height as f32 * scale).round() as u32;
                 let mut vp = doc.viewport_mut();
-                vp.window_size = (phys_w, phys_h);
+                vp.window_size = physical_size(view.size, scale);
                 vp.set_hidpi_scale(scale);
-                drop(vp);
-                doc.resolve(0.0);
             }
             view.needs_render = true;
         }
@@ -400,12 +525,12 @@ impl Engine for Blitz {
         };
         if let Some(ref mut doc) = view.document {
             if let Some(ke) = iced_keyboard_to_blitz(event) {
-                let ui_event = if ke.state == KeyState::Pressed {
-                    UiEvent::KeyDown(ke)
+                let data = if ke.state == KeyState::Pressed {
+                    UiEventData::KeyDown(ke)
                 } else {
-                    UiEvent::KeyUp(ke)
+                    UiEventData::KeyUp(ke)
                 };
-                doc.handle_ui_event(ui_event);
+                doc.handle_ui_event(UiEvent::new(data, now()));
             }
         }
     }
@@ -434,25 +559,8 @@ impl Engine for Blitz {
                 view.mouse_buttons |= mask;
                 let buttons = view.mouse_buttons;
                 if let Some(ref mut doc) = view.document {
-                    let doc_y = point.y + doc.viewport_scroll().y as f32;
-                    doc.handle_ui_event(UiEvent::PointerDown(BlitzPointerEvent {
-                        id: BlitzPointerId::Mouse,
-                        is_primary: true,
-                        coords: PointerCoords {
-                            page_x: point.x,
-                            page_y: doc_y,
-                            screen_x: point.x,
-                            screen_y: point.y,
-                            client_x: point.x,
-                            client_y: point.y,
-                        },
-                        button,
-                        buttons,
-                        mods: Modifiers::empty(),
-                        details: PointerDetails::default(),
-                        element: Default::default(),
-                        active_pointers: Default::default(),
-                    }));
+                    let event = pointer_event(doc, point, button, buttons);
+                    doc.handle_ui_event(UiEvent::new(UiEventData::PointerDown(event), now()));
                 }
             }
             mouse::Event::CursorMoved { .. } => {
@@ -461,27 +569,10 @@ impl Engine for Blitz {
                 };
                 let buttons = view.mouse_buttons;
                 if let Some(ref mut doc) = view.document {
-                    let doc_y = point.y + doc.viewport_scroll().y as f32;
                     // Dispatch as PointerMove (not direct set_hover_to) so
                     // Blitz handles drag-selection logic when a button is held.
-                    doc.handle_ui_event(UiEvent::PointerMove(BlitzPointerEvent {
-                        id: BlitzPointerId::Mouse,
-                        is_primary: true,
-                        coords: PointerCoords {
-                            page_x: point.x,
-                            page_y: doc_y,
-                            screen_x: point.x,
-                            screen_y: point.y,
-                            client_x: point.x,
-                            client_y: point.y,
-                        },
-                        button: MouseEventButton::Main,
-                        buttons,
-                        mods: Modifiers::empty(),
-                        details: PointerDetails::default(),
-                        element: Default::default(),
-                        active_pointers: Default::default(),
-                    }));
+                    let event = pointer_event(doc, point, MouseEventButton::Main, buttons);
+                    doc.handle_ui_event(UiEvent::new(UiEventData::PointerMove(event), now()));
                 }
                 let doc_cursor = view.document.as_ref().and_then(|d| d.get_cursor());
                 let shell_cursor = *view.cursor_icon.lock().unwrap();
@@ -507,29 +598,17 @@ impl Engine for Blitz {
                 view.mouse_buttons.remove(mask);
                 let buttons = view.mouse_buttons;
                 if let Some(ref mut doc) = view.document {
-                    let doc_y = point.y + doc.viewport_scroll().y as f32;
-                    doc.handle_ui_event(UiEvent::PointerUp(BlitzPointerEvent {
-                        id: BlitzPointerId::Mouse,
-                        is_primary: true,
-                        coords: PointerCoords {
-                            page_x: point.x,
-                            page_y: doc_y,
-                            screen_x: point.x,
-                            screen_y: point.y,
-                            client_x: point.x,
-                            client_y: point.y,
-                        },
-                        button,
-                        buttons,
-                        mods: Modifiers::empty(),
-                        details: PointerDetails::default(),
-                        element: Default::default(),
-                        active_pointers: Default::default(),
-                    }));
+                    let event = pointer_event(doc, point, button, buttons);
+                    doc.handle_ui_event(UiEvent::new(UiEventData::PointerUp(event), now()));
                 }
             }
             mouse::Event::CursorLeft => {
                 if let Some(view) = self.views.get_mut(id) {
+                    let buttons = view.mouse_buttons;
+                    if let Some(ref mut doc) = view.document {
+                        let event = pointer_event(doc, point, MouseEventButton::Main, buttons);
+                        doc.handle_ui_event(UiEvent::new(UiEventData::PointerLeave(event), now()));
+                    }
                     view.cursor = Interaction::Idle;
                 }
             }
@@ -541,21 +620,28 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
+        view.fragment = None;
         let Some(ref mut doc) = view.document else {
             return;
         };
 
         // iced and Blitz agree on sign: positive y = scroll up. Blitz
         // clamps to the document bounds and calls request_redraw internally.
-        let delta = match delta {
-            mouse::ScrollDelta::Lines { x, y } => {
-                BlitzWheelDelta::Pixels(x as f64 * 40.0, y as f64 * 40.0)
-            }
-            mouse::ScrollDelta::Pixels { x, y } => BlitzWheelDelta::Pixels(x as f64, y as f64),
+        let (delta, source) = match delta {
+            mouse::ScrollDelta::Lines { x, y } => (
+                BlitzWheelDelta::Pixels(x as f64 * 40.0, y as f64 * 40.0),
+                BlitzWheelSource::Wheel,
+            ),
+            mouse::ScrollDelta::Pixels { x, y } => (
+                BlitzWheelDelta::Pixels(x as f64, y as f64),
+                BlitzWheelSource::Unknown,
+            ),
         };
 
-        doc.handle_ui_event(UiEvent::Wheel(BlitzWheelEvent {
+        let event = BlitzWheelEvent {
             delta,
+            phase: BlitzWheelPhase::default(),
+            source,
             coords: PointerCoords {
                 page_x: 0.0,
                 page_y: 0.0,
@@ -567,39 +653,19 @@ impl Engine for Blitz {
             buttons: MouseEventButtons::None,
             mods: Modifiers::empty(),
             element: Default::default(),
-        }));
+        };
+        doc.handle_ui_event(UiEvent::new(UiEventData::Wheel(event), now()));
     }
 
     fn goto(&mut self, id: ViewId, page_type: PageType) {
-        let color_scheme = self.color_scheme;
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
         match page_type {
             PageType::Html(html) => {
-                let nav = Arc::new(LinkCapture(Arc::clone(&view.nav_capture)));
-                let shell = Arc::new(WebviewShell {
-                    cursor: Arc::clone(&view.cursor_icon),
-                    redraw_requested: Arc::clone(&view.redraw_requested),
-                });
-                let net = new_net_provider();
-                view.net_provider = Arc::clone(&net);
-
-                let doc = create_document(
-                    &html,
-                    &view.url,
-                    &net,
-                    &nav,
-                    &shell,
-                    view.size,
-                    view.scale,
-                    color_scheme,
-                );
-                view.title = document_title(&doc);
-                view.document = Some(doc);
-                view.needs_render = true;
-                view.resource_deadline = Some(Instant::now() + RESOURCE_DRAIN_WINDOW);
-                view.last_resolve = Instant::now();
+                let requested = std::mem::replace(&mut view.pending_remote, true);
+                let remote = self.remote_content && requested;
+                load_html(view, html, remote, self.color_scheme);
             }
             PageType::Url(url) => {
                 view.url = url;
@@ -611,10 +677,31 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
-        if let Some(ref mut doc) = view.document {
-            doc.resolve(0.0);
+        let Some(scroll) = view.document.as_ref().map(|doc| doc.viewport_scroll()) else {
+            return;
+        };
+        let html = std::mem::take(&mut view.html);
+        load_html(view, html, self.remote_content, self.color_scheme);
+        if let Some(doc) = &mut view.document {
+            doc.set_viewport_scroll(scroll);
         }
-        view.needs_render = true;
+    }
+
+    fn set_remote_content(&mut self, enabled: bool) -> bool {
+        self.remote_content = enabled;
+        if !enabled {
+            for view in self.views.values_mut() {
+                view.net.block_remote();
+                view.pending_remote = false;
+            }
+        }
+        true
+    }
+
+    fn page_requested(&mut self, id: ViewId) {
+        if let Some(view) = self.views.get_mut(id) {
+            view.pending_remote = self.remote_content;
+        }
     }
 
     fn go_forward(&mut self, _id: ViewId) {}
@@ -673,35 +760,20 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return false;
         };
-        let doc = match view.document.as_ref() {
-            Some(d) => d,
-            None => return false,
+        let Some(ref mut doc) = view.document else {
+            return false;
         };
-
-        // Try #id first (fast HashMap lookup), then [name="fragment"] via CSS selector.
-        let node_id = doc.get_element_by_id(fragment).or_else(|| {
-            let quoted = fragment.replace('\\', "\\\\").replace('"', "\\\"");
-            doc.query_selector(&format!("[name=\"{quoted}\"]"))
-                .ok()
-                .flatten()
-        });
-
-        if let Some(nid) = node_id {
-            if let Some(node) = doc.get_node(nid) {
-                let pos = node.absolute_position(0.0, 0.0);
-                let target_y = pos.y.max(0.0) as f64;
-                if let Some(ref mut doc) = view.document {
-                    doc.set_viewport_scroll(blitz_dom::Point {
-                        x: 0.0,
-                        y: target_y,
-                    });
-                }
-                view.needs_render = true;
-                return true;
-            }
+        if doc.has_pending_critical_resources() {
+            view.fragment = Some(fragment.to_string());
+            return false;
         }
+        let found = doc.scroll_to_fragment(fragment);
+        view.needs_render |= found;
+        found
+    }
 
-        false
+    fn get_selected_text(&self, id: ViewId) -> Option<String> {
+        self.views.get(id)?.document.as_ref()?.get_selected_text()
     }
 
     fn take_anchor_click(&mut self, id: ViewId) -> Option<String> {
@@ -710,95 +782,657 @@ impl Engine for Blitz {
 }
 
 fn iced_keyboard_to_blitz(event: keyboard::Event) -> Option<BlitzKeyEvent> {
-    use keyboard_types::{Code, Key, Location};
-
-    let (state, iced_key, iced_mods) = match event {
-        keyboard::Event::KeyPressed { key, modifiers, .. } => (KeyState::Pressed, key, modifiers),
-        keyboard::Event::KeyReleased { key, modifiers, .. } => (KeyState::Released, key, modifiers),
-        _ => return None,
-    };
-
-    let kt_key = iced_key_to_blitz_key(&iced_key)?;
-
-    let mut mods = Modifiers::empty();
-    if iced_mods.shift() {
-        mods |= Modifiers::SHIFT;
-    }
-    if iced_mods.control() {
-        mods |= Modifiers::CONTROL;
-    }
-    if iced_mods.alt() {
-        mods |= Modifiers::ALT;
-    }
-    if iced_mods.logo() {
-        mods |= Modifiers::META;
-    }
-
-    let text = if state == KeyState::Pressed {
-        match &kt_key {
-            Key::Character(s) => Some(SmolStr::new(s)),
-            _ => None,
+    let converted = super::keys::convert(&event)?;
+    let (state, text, command) = match event {
+        keyboard::Event::KeyPressed {
+            text, modifiers, ..
+        } => (KeyState::Pressed, text, modifiers.command()),
+        keyboard::Event::KeyReleased { modifiers, .. } => {
+            (KeyState::Released, None, modifiers.command())
         }
-    } else {
-        None
+        keyboard::Event::ModifiersChanged(_) => return None,
     };
+    // Blitz would delete the text without a clipboard to put it on.
+    if command && converted.key == Key::Character("x".into()) {
+        return None;
+    }
 
     Some(BlitzKeyEvent {
-        key: kt_key,
-        code: Code::Unidentified,
-        modifiers: mods,
-        location: Location::Standard,
-        is_auto_repeating: false,
-        is_composing: false,
+        key: converted.key,
+        code: converted.code,
+        modifiers: converted.modifiers,
+        location: converted.location,
+        is_auto_repeating: converted.repeat,
+        is_composing: converted.is_composing,
         state,
         text,
     })
 }
 
-fn iced_key_to_blitz_key(key: &keyboard::Key) -> Option<keyboard_types::Key> {
-    use keyboard::key::Named;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engines::blitz_net::tests::Gate;
 
-    match key {
-        keyboard::Key::Character(s) => Some(keyboard_types::Key::Character(s.to_string())),
-        keyboard::Key::Named(named) => {
-            let k = match named {
-                Named::Enter => keyboard_types::Key::Enter,
-                Named::Tab => keyboard_types::Key::Tab,
-                Named::Space => keyboard_types::Key::Character(" ".to_string()),
-                Named::Backspace => keyboard_types::Key::Backspace,
-                Named::Delete => keyboard_types::Key::Delete,
-                Named::Escape => keyboard_types::Key::Escape,
-                Named::Insert => keyboard_types::Key::Insert,
-                Named::CapsLock => keyboard_types::Key::CapsLock,
-                Named::NumLock => keyboard_types::Key::NumLock,
-                Named::ScrollLock => keyboard_types::Key::ScrollLock,
-                Named::Pause => keyboard_types::Key::Pause,
-                Named::PrintScreen => keyboard_types::Key::PrintScreen,
-                Named::ContextMenu => keyboard_types::Key::ContextMenu,
-                Named::ArrowDown => keyboard_types::Key::ArrowDown,
-                Named::ArrowLeft => keyboard_types::Key::ArrowLeft,
-                Named::ArrowRight => keyboard_types::Key::ArrowRight,
-                Named::ArrowUp => keyboard_types::Key::ArrowUp,
-                Named::End => keyboard_types::Key::End,
-                Named::Home => keyboard_types::Key::Home,
-                Named::PageDown => keyboard_types::Key::PageDown,
-                Named::PageUp => keyboard_types::Key::PageUp,
-                Named::F1 => keyboard_types::Key::F1,
-                Named::F2 => keyboard_types::Key::F2,
-                Named::F3 => keyboard_types::Key::F3,
-                Named::F4 => keyboard_types::Key::F4,
-                Named::F5 => keyboard_types::Key::F5,
-                Named::F6 => keyboard_types::Key::F6,
-                Named::F7 => keyboard_types::Key::F7,
-                Named::F8 => keyboard_types::Key::F8,
-                Named::F9 => keyboard_types::Key::F9,
-                Named::F10 => keyboard_types::Key::F10,
-                Named::F11 => keyboard_types::Key::F11,
-                Named::F12 => keyboard_types::Key::F12,
-                _ => return None,
-            };
-            Some(k)
+    #[test]
+    fn render_publishes_a_scene_with_a_new_generation() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut engine = Blitz::default();
+        let generation = |engine: &Blitz, id| engine.get_view(id).pixels().generation;
+        let size = |engine: &Blitz, id| {
+            let handle = engine.gpu_frame(id).unwrap();
+            let frame = handle.lock().unwrap();
+            frame.as_ref().map(|frame| (frame.width, frame.height))
+        };
+
+        // Without a document too, or the view would show nothing instead of white.
+        let id = engine.new_view(Size::new(33, 20), None);
+        assert_eq!(size(&engine, id), Some((33, 20)));
+        let empty = generation(&engine, id);
+        engine.request_render(id);
+        assert_eq!(generation(&engine, id), empty);
+
+        engine.goto(id, PageType::Html("<p>page</p>".to_string()));
+        engine.request_render(id);
+        let page = generation(&engine, id);
+        assert_ne!(page, empty);
+
+        engine.set_scale_factor(1.25);
+        engine.request_render(id);
+        assert_ne!(generation(&engine, id), page);
+        assert_eq!(size(&engine, id), Some((42, 25)));
+    }
+
+    use iced::keyboard::key::{Code as KeyCode, Named, Physical};
+    use iced::keyboard::{Key as IcedKey, Modifiers as IcedModifiers};
+
+    /// A press of a key, `modified` being what it stands for with Shift or AltGr held.
+    fn press(key: IcedKey, modified: IcedKey, modifiers: IcedModifiers) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key,
+            modified_key: modified,
+            physical_key: Physical::Code(KeyCode::KeyX),
+            location: keyboard::Location::Numpad,
+            modifiers,
+            text: None,
+            repeat: true,
         }
-        _ => None,
+    }
+
+    fn character(key: &str) -> IcedKey {
+        IcedKey::Character(key.into())
+    }
+
+    fn page(html: &str) -> (Blitz, ViewId) {
+        let mut engine = Blitz::default();
+        let page = PageType::Html(html.to_string());
+        let id = engine.new_view(Size::new(400, 300), Some(page));
+        (engine, id)
+    }
+
+    fn mouse(engine: &mut Blitz, id: ViewId, x: f32, event: mouse::Event) {
+        engine.handle_mouse_event(id, Point::new(x, 10.0), event);
+    }
+
+    fn click(engine: &mut Blitz, id: ViewId, x: f32) {
+        let button = mouse::Button::Left;
+        mouse(engine, id, x, mouse::Event::ButtonPressed(button));
+        mouse(engine, id, x, mouse::Event::ButtonReleased(button));
+        engine.request_render(id);
+    }
+
+    fn input_text(engine: &Blitz, id: ViewId) -> String {
+        let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+        let input = doc.query_selector("input").unwrap().unwrap();
+        let input = doc.get_node(input).unwrap().element_data().unwrap();
+        let input = input.text_input_data().unwrap();
+        input.editor.raw_text().to_string()
+    }
+
+    const MOVED: mouse::Event = mouse::Event::CursorMoved {
+        position: Point::ORIGIN,
+    };
+
+    #[test]
+    fn cutting_does_nothing() {
+        let event = |key, modified, modifiers| {
+            iced_keyboard_to_blitz(press(character(key), character(modified), modifiers))
+        };
+        let command = IcedModifiers::COMMAND;
+        assert!(event("ч", "ч", command).is_none());
+        assert!(event("x", "X", command | IcedModifiers::SHIFT).is_none());
+        let all = event("a", "a", command).unwrap();
+        assert_eq!(all.key, Key::Character("a".to_string()));
+    }
+
+    #[test]
+    fn typing_into_a_text_field() {
+        let (mut engine, id) =
+            page("<style>body{margin:0}</style><input style='width:300px;height:30px'>");
+        click(&mut engine, id, 20.0);
+
+        let none = IcedModifiers::empty();
+        let named = |named| IcedKey::Named(named);
+        let mut send = |key: IcedKey, modified: IcedKey, modifiers| {
+            engine.handle_keyboard_event(id, press(key, modified, modifiers));
+            input_text(&engine, id)
+        };
+        send(character("a"), character("A"), IcedModifiers::SHIFT);
+        send(character("a"), character("a"), none);
+        let text = send(character("2"), character("@"), IcedModifiers::SHIFT);
+        assert_eq!(text, "Aa@");
+        assert_eq!(send(named(Named::Space), named(Named::Space), none), "Aa@ ");
+        let shift = IcedModifiers::SHIFT;
+        send(named(Named::ArrowLeft), named(Named::ArrowLeft), shift);
+        assert_eq!(send(character("b"), character("b"), none), "Aa@b");
+
+        send(character("a"), character("a"), IcedModifiers::COMMAND);
+        for key in ["x", "c", "v"] {
+            let text = send(character(key), character(key), IcedModifiers::COMMAND);
+            assert_eq!(text, "Aa@b", "{key}");
+        }
+        assert_eq!(send(character("c"), character("c"), none), "c");
+    }
+
+    #[test]
+    fn selected_text() {
+        let (mut engine, id) = page("<style>body{margin:0}</style><p style='margin:0'>some words");
+        assert_eq!(engine.get_selected_text(id), None);
+        let button = mouse::Button::Left;
+        mouse(&mut engine, id, 0.0, mouse::Event::ButtonPressed(button));
+        for x in [10.0, 200.0, 390.0] {
+            mouse(&mut engine, id, x, MOVED);
+        }
+        mouse(&mut engine, id, 390.0, mouse::Event::ButtonReleased(button));
+        let selected = engine.get_selected_text(id);
+        assert_eq!(selected.as_deref(), Some("some words"));
+    }
+
+    #[test]
+    fn slow_clicks_are_no_double_click() {
+        let (mut engine, id) = page(
+            "<style>body{margin:0}</style>\
+             <input value='some words' style='width:300px;height:30px'>",
+        );
+        click(&mut engine, id, 20.0);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        click(&mut engine, id, 20.0);
+        let key = character("-");
+        engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::empty()));
+        // A double click would have selected the word that is typed over.
+        assert_eq!(input_text(&engine, id).len(), "some words-".len());
+    }
+
+    #[test]
+    fn only_get_is_navigated() {
+        for (method, expected) in [("get", Some("https://a.test/?q=x")), ("post", None)] {
+            let (mut engine, id) = page(&format!(
+                "<style>body{{margin:0}}</style><form action='https://a.test/' method={method}>\
+                 <input type=hidden name=q value=x><button style='width:90px;height:30px'>go"
+            ));
+            click(&mut engine, id, 20.0);
+            let clicked = engine.take_anchor_click(id);
+            assert_eq!(clicked.as_deref(), expected, "{method}");
+        }
+    }
+
+    #[test]
+    fn page_is_redrawn_while_it_animates() {
+        for (duration, animating) in [("60s", true), ("50ms", false)] {
+            let (mut engine, id) = page(&format!(
+                "<style>@keyframes in{{from{{opacity:0}}to{{opacity:1}}}}\
+                 p{{animation:in {duration}}}</style><p>x"
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for _ in 0..10 {
+                engine.update();
+                engine.render();
+            }
+            engine.update();
+            let dirty = engine.views.get(id).unwrap().needs_render;
+            assert_eq!(dirty, animating, "{duration}");
+        }
+    }
+
+    #[test]
+    fn page_parses_as_in_blitz_html() {
+        let long = "<p title='ä'>über 😀 <b>x<i>y</b>z</i>\r\n".repeat(1000);
+        for html in [
+            "",
+            "\u{feff}<!DOCTYPE html><noscript><p>x</p></noscript><table><p>y<tr><td>z<br/>",
+            &long,
+        ] {
+            let (engine, id) = page(html);
+            let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+            let expected = blitz_html::HtmlDocument::from_html(html, DocumentConfig::default());
+            let source = |doc: &BaseDocument| doc.try_root_element().map(|root| root.outer_html());
+            assert_eq!(source(doc), source(&expected));
+        }
+    }
+
+    #[test]
+    fn mail_with_an_xhtml_doctype_is_html() {
+        let body =
+            "<html xmlns='http://www.w3.org/1999/xhtml'><body><p>a&nbsp;b<br>c<p>d</body></html>";
+        let doctype = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN'>";
+        for html in [
+            format!("{doctype}{body}"),
+            format!("<?xml version='1.0'?>{body}"),
+        ] {
+            let (engine, id) = page(&html);
+            let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+            let paragraphs = doc.query_selector_all("body > p").unwrap();
+            let text = |id| doc.get_node(id).unwrap().text_content();
+            let texts: Vec<_> = paragraphs.into_iter().map(text).collect();
+            assert_eq!(texts, ["a\u{a0}bc", "d"]);
+        }
+    }
+
+    #[test]
+    fn parsing_stops_when_the_time_is_up() {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let html = "<p>x</p>".repeat(PARSE_CHUNK);
+        parse(&mut doc.mutate(), &html, Duration::ZERO);
+        let paragraphs = doc.query_selector_all("p").unwrap().len();
+        assert_eq!(paragraphs, PARSE_CHUNK / "<p>x</p>".len());
+    }
+
+    #[test]
+    fn too_deep_page_shows_a_notice() {
+        let too_deep = |engine: &Blitz, id| engine.get_title(id) == "Failed to load";
+        // `html` and `body` count too.
+        let deep = |depth| "<div>".repeat(depth - 2) + "x";
+        let (mut engine, id) = page(&deep(MAX_DEPTH));
+        assert!(!too_deep(&engine, id));
+        let html = deep(MAX_DEPTH + 1);
+        engine.goto(id, PageType::Html(html.clone()));
+        assert!(too_deep(&engine, id));
+        engine.refresh(id);
+        engine.request_render(id);
+        assert!(too_deep(&engine, id) && paints_text(&engine, id));
+        assert_eq!(engine.views.get(id).unwrap().html, html);
+        engine.goto(id, PageType::Html("<title>t</title>".into()));
+        assert_eq!(engine.get_title(id), "t");
+    }
+
+    #[test]
+    fn too_deep_page_ends_its_requests() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (gate, server) = Gate::serve();
+        let images: String = (0..100)
+            .map(|i| format!("<img src='{server}{i}'>"))
+            .collect();
+        page(&(images + &"<div>".repeat(4000)));
+        gate.release();
+        // Time for the queued ones to arrive.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(gate.requests() <= 8, "{}", gate.requests());
+    }
+
+    use crate::fetch::tests::{send, serve, stay_silent};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::runtime::Runtime;
+
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='30'/>";
+
+    /// Ticks until the condition holds.
+    fn tick_until(engine: &mut Blitz, what: &str, done: impl Fn(&Blitz) -> bool) {
+        let start = Instant::now();
+        while !done(engine) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            engine.update();
+            engine.render();
+        }
+    }
+
+    /// Ticks until every request has its answer and what arrived is shown.
+    fn tick_until_loaded(engine: &mut Blitz, runtime: &Runtime) {
+        tick_until(engine, "end of requests", |engine| {
+            // A request asks for a redraw before it ends, so in this order.
+            runtime.metrics().num_alive_tasks() == 0
+                && engine.views.values().all(|view| {
+                    !view.needs_render && !view.redraw_requested.load(Ordering::Acquire)
+                })
+        });
+    }
+
+    fn paints_text(engine: &Blitz, id: ViewId) -> bool {
+        let frame = engine.gpu_frame(id).unwrap();
+        let frame = frame.lock().unwrap();
+        let encoding = frame.as_ref().unwrap().scene.encoding();
+        !encoding.resources.glyphs.is_empty()
+    }
+
+    fn width(engine: &Blitz, id: ViewId, selector: &str) -> f32 {
+        let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+        let node = doc.query_selector(selector).unwrap().unwrap();
+        doc.get_node(node).unwrap().final_layout().size.width
+    }
+
+    /// Updates as `subscription()` does, until nothing is left to do.
+    fn settle(engine: &mut Blitz, id: ViewId) {
+        let start = Instant::now();
+        while let Some(rate) = engine.tick(id) {
+            assert!(start.elapsed() < Duration::from_secs(20), "never settles");
+            std::thread::sleep(rate);
+            engine.update();
+            engine.render();
+        }
+    }
+
+    #[test]
+    fn ticks_only_while_there_is_work() {
+        let (mut engine, id) =
+            page("<style>body{margin:0} p{height:2000px} p:hover{color:red}</style><p>x");
+        let scroll = mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+        };
+        type Change<'a> = &'a dyn Fn(&mut Blitz);
+        let changes: [(&str, Change); 8] = [
+            ("hover", &|engine| mouse(engine, id, 10.0, MOVED)),
+            ("leave", &|engine| {
+                mouse(engine, id, 10.0, mouse::Event::CursorLeft)
+            }),
+            ("scroll", &|engine| mouse(engine, id, 10.0, scroll)),
+            ("resize", &|engine| engine.resize(Size::new(300, 200))),
+            ("scale", &|engine| engine.set_scale_factor(2.0)),
+            ("refresh", &|engine| engine.refresh(id)),
+            ("fragment", &|engine| {
+                engine.scroll_to_fragment(id, "");
+            }),
+            ("page", &|engine| {
+                engine.goto(id, PageType::Html("<b>x</b>".into()))
+            }),
+        ];
+        settle(&mut engine, id);
+        for (name, change) in changes {
+            assert_eq!(engine.tick(id), None, "before {name}");
+            let shown = engine.get_view(id).pixels().generation;
+            change(&mut engine);
+            assert_eq!(engine.tick(id), Some(FRAME_TIME), "{name}");
+            settle(&mut engine, id);
+            assert_ne!(engine.get_view(id).pixels().generation, shown, "{name}");
+        }
+        engine.remove_view(id);
+        assert_eq!(engine.tick(id), None);
+    }
+
+    #[test]
+    fn ticks_until_an_animation_ends() {
+        let (mut engine, id) = page(
+            "<style>@keyframes in{from{width:0}to{width:90px}}\
+             p{width:90px;animation:in 200ms}</style><p>x",
+        );
+        assert_eq!(engine.tick(id), Some(FRAME_TIME));
+        settle(&mut engine, id);
+        assert_eq!(width(&engine, id, "p"), 90.0);
+
+        let (mut engine, id) = page(
+            "<style>@keyframes in{from{width:0}to{width:90px}}\
+             p{animation:in 1s infinite}</style><p>x",
+        );
+        for _ in 0..5 {
+            engine.update();
+            engine.render();
+            assert_eq!(engine.tick(id), Some(FRAME_TIME));
+        }
+    }
+
+    #[test]
+    fn ticks_slowly_while_requests_run() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (gate, server) = Gate::serve();
+        let html = format!("<link rel=stylesheet href='{server}'><p>x");
+        let (mut engine, id) = page(&html);
+        let fragment = "part";
+        assert!(!engine.scroll_to_fragment(id, fragment));
+        engine.update();
+        engine.render();
+        assert_eq!(engine.tick(id), Some(LOADING_TIME));
+        gate.release();
+        settle(&mut engine, id);
+        assert!(paints_text(&engine, id));
+        assert!(engine.views.get(id).unwrap().fragment.is_none());
+
+        // Refused at once, so nothing is loading.
+        engine.set_remote_content(false);
+        engine.refresh(id);
+        assert_eq!(engine.tick(id), Some(FRAME_TIME));
+        engine.render();
+        settle(&mut engine, id);
+        assert!(paints_text(&engine, id));
+        assert_eq!(gate.requests(), 1);
+    }
+
+    #[test]
+    fn page_settles_with_everything_its_stylesheet_brings_in() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let server = serve(|path, _, stream| {
+            std::thread::sleep(Duration::from_millis(30));
+            match path {
+                "/a.css" => send(stream, "200 OK", "", "@import 'b.css';"),
+                "/b.css" => send(
+                    stream,
+                    "200 OK",
+                    "",
+                    "@font-face{font-family:f;src:url(f.ttf)}\
+                     p{width:70px;height:30px;font-family:f;background:url(late.svg)}",
+                ),
+                "/late.svg" | "/i.svg" => {
+                    send(stream, "200 OK", "Content-Type: image/svg+xml\r\n", SVG)
+                }
+                _ => send(stream, "404 Not Found", "", ""),
+            }
+        });
+        let html =
+            format!("<link rel=stylesheet href='{server}a.css'><p>x</p><img src='{server}i.svg'>");
+        let (mut engine, id) = page(&html);
+        settle(&mut engine, id);
+        assert_eq!(runtime.metrics().num_alive_tasks(), 0);
+        assert_eq!(width(&engine, id, "p"), 70.0);
+        assert_eq!(width(&engine, id, "img"), 20.0);
+        // What a page that never stops ticking shows is the same.
+        let shown = engine.get_view(id).pixels().generation;
+        for _ in 0..5 {
+            engine.update();
+            engine.render();
+        }
+        assert_eq!(engine.get_view(id).pixels().generation, shown);
+    }
+
+    #[test]
+    fn stylesheets_in_the_head_that_fail() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let server = serve(|path, _, stream| match path {
+            "/silent.css" => stay_silent(stream),
+            "/ok.css" => send(stream, "200 OK", "", "@import 'nested.css';"),
+            "/nested.css" => send(stream, "200 OK", "", "p{width:70px}"),
+            _ => send(stream, "404 Not Found", "", "p{width:50px}"),
+        });
+        for (name, expected) in [("missing", 200.0), ("silent", 200.0), ("ok", 70.0)] {
+            let mut engine = Blitz::default();
+            let id = engine.new_view(Size::new(200, 100), None);
+            let view = engine.views.get_mut(id).unwrap();
+            let mut net = Provider::new(true);
+            net.load_time = Duration::from_secs(1);
+            view.net = Arc::new(net);
+            view.html = format!(
+                "<head><link rel=stylesheet href='{server}{name}.css'></head>\
+                 <body style='margin:0'><p>x"
+            );
+            view.document = Some(create_document(view, ColorScheme::Light));
+            view.needs_render = true;
+            engine.render();
+            tick_until(&mut engine, name, |engine| {
+                paints_text(engine, id) && width(engine, id, "p") == expected
+            });
+        }
+    }
+
+    #[test]
+    fn images_show_and_an_idle_page_is_not_rendered() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let server = serve(|path, _, stream| match path {
+            "/old.svg" => send(stream, "302 Found", "Location: /new.svg\r\n", ""),
+            "/new.svg" => send(stream, "200 OK", "", SVG),
+            _ => send(stream, "404 Not Found", "", ""),
+        });
+        let (mut engine, id) = page(&format!(
+            "<style>p{{background:url('{server}missing.png')}}</style>\
+             <img id=a src='{server}old.svg'><img id=b src=\"data:image/svg+xml,{SVG}\">\
+             <img src='file:///x.png'><p>x"
+        ));
+        tick_until(&mut engine, "images", |engine| {
+            width(engine, id, "#a") == 20.0 && width(engine, id, "#b") == 20.0
+        });
+        tick_until_loaded(&mut engine, &runtime);
+        let shown = engine.get_view(id).pixels().generation;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            engine.update();
+            engine.request_render(id);
+        }
+        assert_eq!(engine.get_view(id).pixels().generation, shown);
+    }
+
+    /// A server that counts requests, and a page that makes five and two more when hovered.
+    fn tracking() -> (Arc<AtomicUsize>, String) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let server = serve(move |path, _, stream| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            let body = if path == "/a.css" {
+                "@import 'b.css';"
+            } else {
+                ""
+            };
+            send(stream, "200 OK", "", body);
+        });
+        let html = format!(
+            "<style>@import '{server}a.css'; @font-face{{font-family:f;src:url('{server}f.ttf')}}\
+             body{{margin:0}} p{{height:50px;background:url('{server}c.png')}}\
+             p:hover{{background:url('{server}hover.png')}}\
+             @media(min-width:900px){{p{{background:url('{server}wide.png')}}}}</style>\
+             <p>x</p><img src='{server}d.png'>"
+        );
+        (requests, html)
+    }
+
+    #[test]
+    fn remote_content_is_set_per_page() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (requests, html) = tracking();
+        let seen = || requests.swap(0, Ordering::Relaxed);
+        let mut engine = Blitz::default();
+        assert!(engine.set_remote_content(false));
+        let size = Size::new(400, 300);
+        let mail = engine.new_view(size, Some(PageType::Html(html.clone())));
+        tick_until_loaded(&mut engine, &runtime);
+        let requested = engine.new_view(size, None);
+        engine.page_requested(requested);
+
+        // Switched on, the mail stays as it is, whatever happens to it.
+        engine.set_remote_content(true);
+        engine.goto(requested, PageType::Html(html.clone()));
+        mouse(&mut engine, mail, 10.0, MOVED);
+        tick_until_loaded(&mut engine, &runtime);
+        engine.resize(Size::new(1000, 300));
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 0);
+
+        engine.resize(size);
+        let other = engine.new_view(size, Some(PageType::Html(html)));
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 5);
+        engine.refresh(mail);
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 5);
+
+        // Switched off, all of them stop.
+        engine.set_remote_content(false);
+        engine.resize(Size::new(1000, 300));
+        tick_until_loaded(&mut engine, &runtime);
+        engine.refresh(other);
+        tick_until_loaded(&mut engine, &runtime);
+        assert_eq!(seen(), 0);
+    }
+
+    #[test]
+    fn leaving_a_page_ends_its_requests() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let leave: [fn(&mut Blitz, ViewId); 3] = [
+            |engine, id| engine.goto(id, PageType::Html("<p>x".into())),
+            |engine, id| engine.remove_view(id),
+            |engine, _| *engine = Blitz::default(),
+        ];
+        for leave in leave {
+            let (gate, server) = Gate::serve();
+            let html: String = (0..12)
+                .map(|i| format!("<img src='{server}{i}'><iframe src='{server}f{i}'></iframe>"))
+                .collect();
+            let (mut engine, id) = page(&html);
+            gate.wait_for(8);
+            leave(&mut engine, id);
+            gate.release();
+            // Time for the queued ones to arrive.
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(gate.requests(), 8);
+        }
+    }
+
+    #[test]
+    fn refresh_keeps_the_scroll_position() {
+        let (mut engine, id) = page("<title>t</title><div style='height:2000px'>x");
+        engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 });
+        engine.refresh(id);
+        engine.request_render(id);
+        assert_eq!(engine.get_scroll_y(id), 500.0);
+        assert_eq!(engine.get_title(id), "t");
+        assert!(paints_text(&engine, id));
+    }
+
+    #[test]
+    fn fragment_waits_for_the_stylesheets() {
+        let runtime = Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let ready = Arc::new(AtomicBool::new(false));
+        let released = Arc::clone(&ready);
+        let server = serve(move |_, _, stream| {
+            while !released.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            send(stream, "200 OK", "", "#space{height:700px}");
+        });
+        let html = format!(
+            "<head><link rel=stylesheet href='{server}a.css'></head>\
+             <body style='margin:0'><div id=space></div><p id=part>x</p>\
+             <div style='height:2000px'>"
+        );
+        let wheel = mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 };
+        for (scrolled, expected) in [(false, 700.0..750.0), (true, 0.0..1.0)] {
+            ready.store(false, Ordering::Relaxed);
+            let (mut engine, id) = page(&html);
+            assert!(!paints_text(&engine, id));
+            assert!(!engine.scroll_to_fragment(id, "part"));
+            if scrolled {
+                engine.scroll(id, wheel);
+            }
+            ready.store(true, Ordering::Relaxed);
+            tick_until(&mut engine, "layout", |engine| {
+                width(engine, id, "#part") > 0.0
+            });
+            let y = engine.get_scroll_y(id);
+            assert!(expected.contains(&y), "{y}");
+        }
     }
 }

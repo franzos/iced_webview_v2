@@ -1,0 +1,728 @@
+//! Hostile and expensive inputs, one child process per case.
+//!
+//! Run a subset by name: `cargo test --test hostile -- nest`.
+//! `HOSTILE_CASE=<name> <test binary>` runs one case in the current process, fixed or not.
+#![cfg_attr(not(feature = "litehtml"), allow(dead_code))]
+
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use std::{env, fs, process, thread};
+
+use iced::Size;
+use iced_webview::{Engine, PageType, ViewId};
+
+const PARALLEL: usize = 4;
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+static PEAK_KB: AtomicU64 = AtomicU64::new(0);
+
+struct Case {
+    name: &'static str,
+    /// Cases that are not fixed are skipped.
+    fixed: bool,
+    /// Passes if it returns without panicking.
+    run: fn(),
+}
+
+const CASES: &[Case] = &[
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml plain",
+        fixed: true,
+        run: || assert_height(litehtml("<p>hello", 1.0), 1.0, 1080.0),
+    },
+    // One viewport plus the margins of html, body and p.
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml fullheight",
+        fixed: true,
+        run: || {
+            let html = "<style>html,body{height:100%}</style><p>x";
+            assert_height(litehtml(html, 1.0), 1080.0, 1150.0);
+            assert_peak(60);
+        },
+    },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml nul",
+        fixed: true,
+        run: || assert_height(litehtml("<p>a\0b", 1.0), 1.0, 1080.0),
+    },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml nest 100000",
+        fixed: true,
+        run: || {
+            let html = format!("<p>x</p>{}", "<div>".repeat(100_000));
+            assert_height(litehtml(&html, 1.0), 1.0, 1080.0);
+        },
+    },
+    // litehtml asks for a background once per element.
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml broken data image",
+        fixed: true,
+        run: || {
+            // A 4096x4096 PNG that is cut off just before its end.
+            let head =
+                "iVBORw0KGgoAAAANSUhEUgAAEAAAABAAAQAAAADa2Bm6AAAH40lEQVR42u3BMQEAAADCoPVPbQo/o";
+            let png = format!("{head}{}BZeRY7", "A".repeat(2669));
+            let style =
+                format!("<style>p{{background:url('data:image/png;base64,{png}')}}</style>");
+            assert_height(
+                litehtml(&(style + &"<p>x".repeat(10_000)), 1.0),
+                1080.0,
+                1e6,
+            );
+        },
+    },
+    // Two copies of a 256 MiB frame exist while it is captured.
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml height 9999999 2.0",
+        fixed: true,
+        run: || {
+            let html = "<div style=\"height:9999999px;background:#eee\">x</div>";
+            let (mut engine, id) = render::<iced_webview::Litehtml>(html, 2.0);
+            engine.get_view(id).as_handle();
+            engine.refresh(id);
+            engine.render();
+            engine.get_view(id).as_handle();
+            assert_height(engine.get_content_height(id), 8000.0, 9000.0);
+            assert_peak(600);
+            let after = anon_kb() / 1024;
+            assert!(after <= 320, "{after} MB after rendering");
+        },
+    },
+    // 220 MB for the document and up to 480 MB for two copies of the frame. How much of the
+    // empty parts is resident depends on transparent huge pages.
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml p 50000",
+        fixed: true,
+        run: || {
+            assert_height(litehtml(&"<p>x".repeat(50_000), 1.0), 1080.0, 32_768.0);
+            assert_peak(750);
+        },
+    },
+    // Without a base URL, neither resource has an address.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz rel",
+        fixed: true,
+        run: || assert_paints("<img src=\"logo.png\"><p>x"),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz link",
+        fixed: true,
+        run: || assert_paints("<link rel=stylesheet href=\"a.css\"><p>x"),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz badurl",
+        fixed: true,
+        run: || assert_paints("<img src=\"http://[\"><p>x"),
+    },
+    // The patterns b and c refer to each other.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz svgloop",
+        fixed: true,
+        run: || {
+            let pattern = |id, href| {
+                format!("<pattern id='{id}' width='5' height='5' xlink:href='#{href}'/>")
+            };
+            assert_paints(&format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' \
+                 xmlns:xlink='http://www.w3.org/1999/xlink' width='50' height='50'>\
+                 <defs>{}{}{}</defs>\
+                 <rect width='50' height='50' fill='url(#a)'/></svg><p>x",
+                pattern("a", "b"),
+                pattern("b", "c"),
+                pattern("c", "b"),
+            ));
+        },
+    },
+    #[cfg(all(feature = "blitz", target_os = "linux"))]
+    Case {
+        name: "blitz src file",
+        fixed: true,
+        run: || {
+            assert_unread(|file| {
+                format!(
+                    "<link rel=stylesheet href='{file}'><link rel=icon href='{file}'>\
+                     <style>@import '{file}'; @font-face{{font-family:f;src:url('{file}')}}\
+                     p{{font-family:f;background:url('{file}')}}</style>\
+                     <img src='{file}'><img srcset='{file} 1x'><video poster='{file}'></video>\
+                     <object data='{file}'></object><embed src='{file}'>\
+                     <input type=image src='{file}'><p>x"
+                )
+            });
+        },
+    },
+    #[cfg(all(feature = "blitz", target_os = "linux"))]
+    Case {
+        name: "blitz iframe file",
+        fixed: true,
+        run: || assert_unread(|file| format!("<iframe src='{file}'></iframe><p>x")),
+    },
+    // usvg can open files by itself, by URL or path.
+    #[cfg(all(feature = "blitz", target_os = "linux"))]
+    Case {
+        name: "blitz svg image file",
+        fixed: true,
+        run: || {
+            assert_unread(|file| {
+                let path = file.trim_start_matches("file://");
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>\
+                     <image href='{file}' width='9' height='9'/>\
+                     <image href='{path}' width='9' height='9'/><use href='{file}'/></svg>"
+                );
+                format!("{svg}<img src=\"data:image/svg+xml,{svg}\"><p>x")
+            });
+        },
+    },
+    // Worker threads read the style data of the page while others arrive and are added to it.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz many imports",
+        fixed: true,
+        run: || {
+            let font = "@font-face{font-family:f;src:url(data:,x)}";
+            let sheet = |i| format!("@import url('data:text/css,/*{i}*/{}');", font.repeat(400));
+            let imports: String = (0..40).map(sheet).collect();
+            let styles = "<style media=print>p{}</style>".repeat(200);
+            let html = format!("<style>{imports}</style>{styles}<p>x");
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _guard = runtime.enter();
+            for _ in 0..3 {
+                let (mut engine, _) = render::<iced_webview::Blitz>(&html, 1.0);
+                while runtime.metrics().num_alive_tasks() > 0 {
+                    engine.update();
+                    engine.render();
+                }
+            }
+        },
+    },
+    // PNGs of 12000x12000 pixels, 110 KB each.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz large images",
+        fixed: true,
+        run: || {
+            const SIDE: u32 = 12_000;
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            let mut chunk = |name: &[u8], data: &[u8]| {
+                let content = [name, data].concat();
+                png.extend((data.len() as u32).to_be_bytes());
+                png.extend(&content);
+                png.extend(crc32(&content).to_be_bytes());
+            };
+            let side = SIDE.to_be_bytes();
+            chunk(b"IHDR", &[&side[..], &side, &[1, 0, 0, 0, 0]].concat());
+            chunk(b"IDAT", &compressed_zeros(SIDE * (1 + SIDE / 8)));
+            chunk(b"IEND", b"");
+            let image = |i| format!("<img width=9 src='{}#{i}'>", data_url("image/png", &png));
+            settles(&((0..4).map(image).collect::<String>() + "<p>x"));
+            assert_peak(300);
+        },
+    },
+    // 60 tables of 20 MB in the same 130 KB.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz large font",
+        fixed: true,
+        run: || {
+            const TABLES: u16 = 60;
+            const SIZE: u32 = 20 << 20;
+            let zeros = compressed_zeros(SIZE);
+            let start = 44 + 20 * u32::from(TABLES);
+            let mut font = b"wOFF\0\x01\0\0".to_vec();
+            font.extend((start + zeros.len() as u32).to_be_bytes());
+            font.extend(TABLES.to_be_bytes());
+            font.resize(44, 0);
+            for table in 0..TABLES {
+                font.extend([b'T', b'a', (table >> 8) as u8, table as u8]);
+                for number in [start, zeros.len() as u32, SIZE, 0] {
+                    font.extend(number.to_be_bytes());
+                }
+            }
+            font.extend(zeros);
+            settles(&format!(
+                "<style>@font-face{{font-family:f;src:url({})}}</style>\
+                 <p style='font-family:f'>x",
+                data_url("font/woff", &font)
+            ));
+            assert_peak(300);
+        },
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nested svg",
+        fixed: true,
+        run: || {
+            let (open, close) = ("<g opacity='.9'>".repeat(400), "</g>".repeat(400));
+            let mut svg = "<svg xmlns='http://www.w3.org/2000/svg'/>".to_string();
+            for _ in 0..6 {
+                svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{open}\
+                     <image width='9' height='9' href='{}'/>{close}</svg>",
+                    data_url("image/svg+xml", svg.as_bytes())
+                );
+            }
+            let url = data_url("image/svg+xml", svg.as_bytes());
+            settles(&format!("<img src='{url}'><p>x"));
+            // Without the groups, which would be too deep for a page.
+            let inline = svg.replacen(&open, "", 1).replacen(&close, "", 1);
+            settles(&format!("{inline}<p>x"));
+        },
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz many elements",
+        fixed: true,
+        run: || {
+            assert_too_deep(&"<p>x".repeat(600_000));
+            let bold: String = (0..240).map(|i| format!("<b title={i}>")).collect();
+            assert_too_deep(&format!("<p>{bold}x{}", "<p>x</p>".repeat(100_000)));
+        },
+    },
+    // In everything whose layout recurses in its own way.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest at the limit",
+        fixed: true,
+        run: || {
+            let divs = "<div>".repeat(BLITZ_DEPTH - 2);
+            for style in ["", "display:inline-block", "display:flex", "display:grid"] {
+                let style = format!("<style>body{{margin:0}} div{{{style}}}</style>");
+                assert_usable(&format!("{style}{divs}deep text"));
+            }
+            // With the `tbody` that the parser adds.
+            let tables =
+                "<table cellspacing=0 cellpadding=0><tr><td>".repeat((BLITZ_DEPTH - 2) / 4);
+            assert_usable(&format!("<body style='margin:0'>{tables}deep text"));
+        },
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest 4000",
+        fixed: true,
+        run: || assert_too_deep(&"<div>".repeat(4000)),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest 100000",
+        fixed: true,
+        run: || assert_too_deep(&"<div>".repeat(100_000)),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest 2 MB",
+        fixed: true,
+        run: || assert_too_deep(&"<div>".repeat(400_000)),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest xhtml",
+        fixed: true,
+        run: || {
+            let doctype = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN'>";
+            let divs = "<div>".repeat(200_000);
+            assert_too_deep(&format!("{doctype}{divs}"));
+            // Text for the HTML parser, elements for an XML one.
+            let html = format!("{doctype}<title>{divs}</title><p>x");
+            assert_paints(&html);
+        },
+    },
+    // The end tag of a formatting element makes the parser move everything inside.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nest in b",
+        fixed: true,
+        run: || {
+            for depth in [700, 1000, 10_000, 20_000] {
+                assert_too_deep(&format!("<b>{}x</b>", "<div>".repeat(depth)));
+            }
+        },
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo requests",
+        fixed: true,
+        run: servo_requests,
+    },
+];
+
+/// Reads neither the network, while remote content is off, nor local files.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_requests() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let request: Vec<_> = line.split(' ').take(2).collect();
+            log.lock().unwrap().push(request.join(" "));
+            let _ = (&stream).write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let count = |request: &str| {
+        let requests = requests.lock().unwrap();
+        requests.iter().filter(|r| *r == request).count()
+    };
+
+    let file = concat!(
+        "file://",
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/webview_blitz.png"
+    );
+    let mail = format!(
+        "<meta http-equiv=refresh content='1;url={server}/refresh'>\
+         <iframe src='{server}/frame'></iframe>\
+         <img src='{server}/image'><img id=local src='{file}'>\
+         <script>navigator.sendBeacon('{server}/beacon'); fetch('{server}/fetch');\
+         new WebSocket('{server}/socket'.replace('http', 'ws'));\
+         setTimeout(() => location = '{file}', 500);\
+         setInterval(() => fetch('{server}/later'), 100);\
+         setTimeout(() => document.title = 'local ' + local.naturalWidth, 1500)</script>"
+    );
+    let mut engine = iced_webview::Servo::default();
+    assert!(engine.set_remote_content(false));
+    let id = engine.new_view(Size::new(400, 300), Some(PageType::Html(mail.clone())));
+    let wait = |engine: &mut iced_webview::Servo, done: &dyn Fn(&iced_webview::Servo) -> bool| {
+        while !done(engine) {
+            thread::sleep(Duration::from_millis(10));
+            engine.update();
+            engine.render();
+        }
+    };
+    let shows = |engine: &iced_webview::Servo, title| engine.get_title(id) == title;
+    wait(&mut engine, &|engine| shows(engine, "local 0"));
+    // The page gets no permission to navigate out of a refresh.
+    engine.refresh(id);
+    wait(&mut engine, &|engine| !shows(engine, "local 0"));
+    wait(&mut engine, &|engine| shows(engine, "local 0"));
+    assert_eq!(*requests.lock().unwrap(), [""; 0]);
+    assert_eq!(engine.get_url(id), "about:blank");
+
+    // Servo forgets pages more than 20 entries back with the next step, and requests them again.
+    let first = PageType::Url(format!("{server}/first"));
+    engine.goto(id, first);
+    wait(&mut engine, &|engine| {
+        engine.get_url(id).ends_with("/first")
+    });
+    let back = "<title>back</title><script>onload = () => { const n = history.length; let i = 0;\
+                const timer = setInterval(() => { if (++i <= 25) location.hash = i;\
+                else { clearInterval(timer); history.back();\
+                setTimeout(() => history.go(n - history.length), 300); } }, 10) }</script>";
+    engine.goto(id, PageType::Html(back.to_string()));
+    wait(&mut engine, &|engine| shows(engine, "back"));
+    let after = Instant::now() + Duration::from_millis(1500);
+    wait(&mut engine, &|_| Instant::now() > after);
+    assert_eq!(*requests.lock().unwrap(), ["GET /first"]);
+
+    // A click may navigate. The form keeps its method, although remote content is on by then.
+    let form = format!(
+        "<title>form</title><form method=post action='{server}/form'><button name=a value=b \
+         style='position:fixed;left:0;top:0;width:100%;height:100%'>x</button></form>"
+    );
+    engine.goto(id, PageType::Html(form));
+    wait(&mut engine, &|engine| shows(engine, "form"));
+    let after = Instant::now() + Duration::from_millis(300);
+    wait(&mut engine, &|_| Instant::now() > after);
+    engine.set_remote_content(true);
+    let (point, button) = (iced::Point::new(50.0, 50.0), iced::mouse::Button::Left);
+    for event in [
+        iced::mouse::Event::ButtonPressed(button),
+        iced::mouse::Event::ButtonReleased(button),
+    ] {
+        engine.handle_mouse_event(id, point, event);
+    }
+    wait(&mut engine, &|_| count("POST /form") == 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    engine.goto(id, PageType::Html(mail));
+    wait(&mut engine, &|_| {
+        ["/frame", "/image", "/fetch", "/socket", "/refresh"]
+            .into_iter()
+            .all(|path| count(&format!("GET {path}")) > 0)
+    });
+    wait(&mut engine, &|engine| {
+        engine.get_url(id).ends_with("/refresh")
+    });
+    assert_eq!(count("POST /beacon"), 0);
+}
+
+/// The deepest page Blitz shows, with `html` and `body`.
+#[cfg(feature = "blitz")]
+const BLITZ_DEPTH: usize = 256;
+
+/// Renders a page that gets the URL of a pipe, which is empty afterwards if anything read it.
+#[cfg(all(feature = "blitz", target_os = "linux"))]
+fn assert_unread(html: fn(&str) -> String) {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"content").unwrap();
+    drop(writer);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let file = format!("file:///proc/self/fd/{}", reader.as_raw_fd());
+    let (mut engine, _) = render::<iced_webview::Blitz>(&html(&file), 1.0);
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(50));
+        engine.update();
+        engine.render();
+    }
+    let mut left = String::new();
+    reader.read_to_string(&mut left).unwrap();
+    assert_eq!(left, "content", "the page read a local file");
+}
+
+#[cfg(feature = "blitz")]
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    let mut url = format!("data:{mime},");
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    url
+}
+
+/// `len` zeros in zlib format, 13 bits for every 258 of them.
+#[cfg(feature = "blitz")]
+fn compressed_zeros(len: u32) -> Vec<u8> {
+    let (mut bytes, mut current, mut used) = (vec![0x78, 0x01], 0u8, 0);
+    let mut push = |bits: &str| {
+        for bit in bits.bytes() {
+            current |= (bit - b'0') << used;
+            used += 1;
+            if used == 8 {
+                bytes.push(current);
+                (current, used) = (0, 0);
+            }
+        }
+    };
+    // The last block, with the fixed codes, starts with one zero.
+    push("11000110000");
+    for _ in 0..(len - 1) / 258 {
+        push("1100010100000");
+    }
+    for _ in 0..(len - 1) % 258 {
+        push("00110000");
+    }
+    // The end, filled up to a byte.
+    push("00000000000000");
+    bytes.extend(((len % 65521) << 16 | 1).to_be_bytes());
+    bytes
+}
+
+#[cfg(feature = "blitz")]
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
+/// Updates a page until its requests have ended.
+#[cfg(feature = "blitz")]
+fn settles(html: &str) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let (mut engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    while runtime.metrics().num_alive_tasks() > 0 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    engine.update();
+    engine.render();
+    assert_eq!(engine.get_title(id), "");
+}
+
+/// Blitz has no content height, so this looks for the text that every case ends with.
+#[cfg(feature = "blitz")]
+fn assert_paints(html: &str) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let (engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    let handle = engine.gpu_frame(id).unwrap();
+    let frame = handle.lock().unwrap();
+    assert!(
+        !frame
+            .as_ref()
+            .unwrap()
+            .scene
+            .encoding()
+            .resources
+            .glyphs
+            .is_empty(),
+        "no text painted"
+    );
+}
+
+/// Paints, resizes, selects and drops a page whose text is on the first line.
+#[cfg(feature = "blitz")]
+fn assert_usable(html: &str) {
+    use iced::mouse::{Button, Event};
+    use iced::Point;
+
+    assert_paints(html);
+    let (mut engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    assert_eq!(engine.get_title(id), "");
+    engine.resize(Size::new(800, 600));
+    engine.render();
+    let moved = Event::CursorMoved {
+        position: Point::ORIGIN,
+    };
+    engine.handle_mouse_event(id, Point::new(0.0, 10.0), moved);
+    engine.handle_mouse_event(
+        id,
+        Point::new(0.0, 10.0),
+        Event::ButtonPressed(Button::Left),
+    );
+    engine.handle_mouse_event(id, Point::new(30.0, 10.0), moved);
+    engine.render();
+    let selected = engine.get_selected_text(id);
+    assert!(
+        selected.is_some_and(|text| "deep text".starts_with(&text)),
+        "{html}"
+    );
+}
+
+#[cfg(feature = "blitz")]
+fn assert_too_deep(html: &str) {
+    let (engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    assert_eq!(engine.get_title(id), "Failed to load");
+}
+
+#[cfg(feature = "litehtml")]
+fn litehtml(html: &str, scale: f32) -> f32 {
+    content_height::<iced_webview::Litehtml>(html, scale)
+}
+
+fn content_height<E: Engine + Default>(html: &str, scale: f32) -> f32 {
+    let (engine, id) = render::<E>(html, scale);
+    engine.get_content_height(id)
+}
+
+fn render<E: Engine + Default>(html: &str, scale: f32) -> (E, ViewId) {
+    let mut engine = E::default();
+    engine.set_scale_factor(scale);
+    let id = engine.new_view(Size::new(1920, 1080), Some(PageType::Html(html.into())));
+    engine.update();
+    engine.render();
+    (engine, id)
+}
+
+fn assert_height(height: f32, min: f32, max: f32) {
+    assert!(
+        (min..=max).contains(&height),
+        "height {height}, expected {min} to {max}"
+    );
+}
+
+/// Without file mappings, because litehtml maps every installed font. Only checked on Linux.
+fn assert_peak(max_mb: u64) {
+    let now = anon_kb();
+    let peak = PEAK_KB.load(Ordering::Relaxed).max(now) / 1024;
+    assert!(
+        peak <= max_mb,
+        "peak {peak} MB, expected at most {max_mb} MB"
+    );
+}
+
+fn anon_kb() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let anon = status.lines().find_map(|l| l.strip_prefix("RssAnon:"));
+    anon.and_then(|v| v.trim().strip_suffix(" kB")?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Samples memory until the case ends or the time is up.
+fn watch() {
+    let start = Instant::now();
+    while start.elapsed() < TIMEOUT {
+        PEAK_KB.fetch_max(anon_kb(), Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(1));
+    }
+    eprintln!("timeout after {TIMEOUT:?}");
+    process::exit(124);
+}
+
+fn main() -> ExitCode {
+    if let Ok(name) = env::var("HOSTILE_CASE") {
+        let case = CASES.iter().find(|c| c.name == name).expect("unknown case");
+        thread::spawn(watch);
+        // A spawned thread has a 2 MiB stack, the smallest an app is likely to use.
+        return match thread::spawn(case.run).join() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(101),
+        };
+    }
+
+    let filter = env::args().nth(1).filter(|a| !a.starts_with('-'));
+    let cases: Vec<&Case> = CASES
+        .iter()
+        .filter(|c| filter.as_ref().is_none_or(|f| c.name.contains(f.as_str())))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    thread::scope(|s| {
+        for _ in 0..PARALLEL {
+            s.spawn(|| {
+                while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if !case.fixed {
+                        println!("hostile {} ... skipped, not fixed", case.name);
+                        continue;
+                    }
+                    match run_child(case.name) {
+                        Ok(()) => println!("hostile {} ... ok", case.name),
+                        Err(reason) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            println!("hostile {} ... FAILED: {reason}", case.name);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    ExitCode::from(u8::from(failed.into_inner() > 0))
+}
+
+fn run_child(name: &str) -> Result<(), String> {
+    // SpiderMonkey reserves far more address space than it uses.
+    let memory = if name.starts_with("servo") {
+        "unlimited"
+    } else {
+        "4000000"
+    };
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -v {memory}; ulimit -c 0; exec \"$0\""))
+        .arg(env::current_exe().unwrap())
+        .env("HOSTILE_CASE", name)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!("{}\n{stderr}", output.status))
+}

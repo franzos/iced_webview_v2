@@ -1,7 +1,6 @@
 (use-modules (guix packages)
              (guix search-paths)
              (gnu packages rust)
-             (px packages rust)
              (gnu packages commencement)
              (gnu packages tls)
              (gnu packages base)
@@ -12,6 +11,9 @@
              (gnu packages vulkan)
              (gnu packages fontutils)
              (gnu packages gl)
+             (gnu packages cmake)
+             (gnu packages python)
+             (gnu packages assembly)
              (gnu packages gdb))
 
 (define openssl-with-dir
@@ -26,8 +28,8 @@
            (package-native-search-paths openssl)))))
 
 (packages->manifest
- (list rust-1.92
-       (list rust-1.92 "cargo")
+ (list rust
+       (list rust "cargo")
        rust-analyzer
        gcc-toolchain
        clang-toolchain-21
@@ -39,5 +41,8 @@
        fontconfig
        mesa
        gnu-make
+       cmake
+       python
+       nasm
        gdb
        openssl-with-dir))
