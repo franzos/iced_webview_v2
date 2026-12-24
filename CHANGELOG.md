@@ -1,41 +1,57 @@
 # Changelog
 
-## [Unreleased] — `iced_main_blitz_main` branch
-
-### Security
-- Fixed a panic on malformed CSS (`@import` at end of stylesheet) triggerable by remote content
-- Download size limits are enforced while streaming instead of after buffering the whole body
-- Capped images fetched per page (128) and clamped litehtml render height to prevent memory exhaustion from hostile pages
-- Updated dependencies with known advisories (rustls-webpki, quinn-proto, tar, thin-vec)
-- Documented the disabled CEF sandbox and the fetch pipeline's SSRF exposure
+## [Unreleased] — `next` branch
 
 ### Fixed
-- CEF: initialization is guarded once-per-process; a second engine instance fails cleanly instead of corrupting CEF state
-- Servo: the rendering context is resized with the view; empty frames are logged instead of silently kept stale
-- Page titles are reported for the Blitz and litehtml engines (`on_title_change`)
 - Wrong gamma for CPU-rendered engines on sRGB surfaces (builds without the `blitz` feature)
-- Stale image fetches from a previous page no longer corrupt the current page's fetch tracking
-- litehtml: container access reworked to raw-pointer provenance, removing an aliasing soundness hole
 
 ### Changed
 - Blitz rasterizes directly on iced's `wgpu::Device` via a shared Vello renderer
 - iced pinned to `master`, blitz to `0.3.0-beta.2`, Servo to `0.5` (stylo 0.20, wgpu 29)
 - Widget impls migrated to iced master's `Widget` trait (no `Clipboard` param on `update`)
 - Shader texture format switched to linear `Rgba8Unorm`
-- GPU texture upload is skipped when the frame is unchanged; removed a per-frame full-buffer clone on the shader path
-- Errors and warnings go through the `log` crate instead of stderr
-- View IDs use a monotonic counter; the `rand` dependency was removed
-- URL/title polling happens on update ticks and navigation only, not on every input event
-- Stylesheets are fetched concurrently (limit 8) instead of sequentially
-- `Engine` trait: removed unused `focus`/`unfocus` methods and ignored size parameters
-- Added `Servo::try_new`, `Cef::try_new`, and `WebView::with_engine` for fallible engine construction
-- Widget logic duplicated between `basic` and `advanced` moved to an internal shared module
+- litehtml: container accessed through a raw pointer; two mutable references to it still exist while a document is loaded
 
 ### Added
 - `engines::GpuFrame` / `GpuFrameHandle` types and `Engine::gpu_frame()` trait method
 
 ### Removed
 - `GpuRasterizer` / `VelloImageRenderer` CPU-buffer path in the blitz engine
+
+## [0.1.13] - 2026-09-05
+
+### Added
+- `blitz-vello-cpu` feature: CPU rasterization via `anyrender_vello_cpu`, multithreaded
+
+### Changed
+- Blitz: rasterizes a two-viewport band; scrolling inside it skips the repaint
+- Shader path: viewport slice selected on the GPU via a UV offset
+
+## [0.1.12] - 2026-09-05
+
+### Security
+- Panic on malformed CSS (`@import` at end of stylesheet) from remote content
+- Download size limit enforced while streaming, not after buffering
+- Max 128 images per page; litehtml render height clamped
+- CEF sandbox status and fetch SSRF exposure documented
+- Dependency refresh: crossbeam-epoch, h2, quick-xml advisories cleared (remaining ones come from Servo 0.1)
+
+### Fixed
+- CEF: one init per process; a second engine instance fails cleanly
+- Servo: rendering context resized with the view; empty frames logged
+- `on_title_change` for Blitz and litehtml
+- Image fetches from a previous page no longer affect the current page
+- litehtml: container access via raw-pointer provenance (aliasing soundness hole)
+
+### Changed
+- Shader path: unchanged frames skip the texture upload; no per-frame buffer clone
+- Logging via `log` instead of stderr
+- View IDs from a monotonic counter; `rand` dependency dropped
+- URL/title polling on update ticks and navigation only
+- Stylesheets fetched concurrently (limit 8)
+- `Engine` trait: `focus`/`unfocus` and unused size parameters removed
+- `Servo::try_new`, `Cef::try_new`, `WebView::with_engine`
+- Shared widget logic moved out of `basic`/`advanced` into one internal module
 
 ## [0.1.11] - 2026-05-26
 
