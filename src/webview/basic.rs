@@ -506,7 +506,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     pub fn view<'a, T: 'a>(&'a self) -> Element<'a, Action, T> {
         let id = match self.get_current_view_id() {
             Some(id) => id,
-            None => return iced::widget::Column::new().into(),
+            None => return iced::Widget::boxed(iced::widget::Space::new()),
         };
         widget::view(
             &self.engine,

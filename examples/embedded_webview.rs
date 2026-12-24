@@ -1,6 +1,6 @@
 use iced::{
     widget::{button, column, container, row, text},
-    Element, Length, Subscription, Task,
+    Element, Length, Subscription, Task, Widget,
 };
 use iced_webview::{Action, PageType, WebView};
 
@@ -129,14 +129,17 @@ impl App {
 
         if self.show_webview {
             if let Some(current_view) = self.current_view {
-                column = column.push(column![
-                    text(format!("view index: {}", current_view)),
-                    self.webview.view().map(Message::WebView),
-                    text(format!("Url: {:?}", self.webview_url)),
-                ]);
+                column = column.push(
+                    column![
+                        text(format!("view index: {}", current_view)),
+                        self.webview.view().map(Message::WebView),
+                        text(format!("Url: {:?}", self.webview_url)),
+                    ]
+                    .boxed(),
+                );
             }
         }
-        column.into()
+        column.boxed()
     }
 
     fn subscription(&self) -> Subscription<Message> {

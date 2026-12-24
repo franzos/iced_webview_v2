@@ -1,4 +1,4 @@
-use iced::{Element, Subscription, Task};
+use iced::{Element, Subscription, Task, Widget};
 use iced_webview::{Action, PageType, WebView};
 
 #[cfg(not(feature = "servo"))]
@@ -73,9 +73,9 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         if self.ready {
-            self.webview.view().map(Message::WebView)
+            self.webview.view().map(Message::WebView).boxed()
         } else {
-            iced::widget::text("Loading...").into()
+            iced::widget::text("Loading...").boxed()
         }
     }
 

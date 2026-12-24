@@ -176,7 +176,12 @@ fn pack_origin(bounds: Rectangle, scale: f32, frame_width: f32) -> u32 {
     if (bounds.width * scale - frame_width).abs() > 1.0 {
         return STRETCH;
     }
-    let pack = |start: f32| ((start * scale).round().clamp(-32767.0, 32766.0) + 32768.0) as u32;
+    // iced adds this before rounding the clip bounds.
+    const NUDGE: f32 = 0.001;
+    let pack = |start: f32| {
+        let pixel = (start * scale + NUDGE).round();
+        (pixel.clamp(-32767.0, 32766.0) + 32768.0) as u32
+    };
     pack(bounds.x) | pack(bounds.y) << 16
 }
 
@@ -463,6 +468,8 @@ mod tests {
             (187.0, 7.0, 1.5, (281, 11)),
             (-1.0, -1.0, 1.0, (-1, -1)),
             (10.0, -9000.0, 2.0, (20, -18000)),
+            (5.2499, 10.4998, 2.0, (11, 21)),
+            (10.4998, 10.498, 1.0, (11, 10)),
         ] {
             let bounds = Rectangle::new(iced::Point::new(x, y), iced::Size::new(9.0, 9.0));
             assert_eq!(unpack(pack_origin(bounds, scale, 9.0 * scale)), expected);

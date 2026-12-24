@@ -347,14 +347,14 @@ fn cursor_shape_only_over_the_view() {
 fn state_outlives_the_widget() {
     let image = ImageInfo::blank(1, 1);
     let widget = || -> Element<'_, ()> {
-        Element::new(ImageWidget {
+        iced::Widget::boxed(ImageWidget {
             input: input(),
             image: &image,
             selection_rects: &[],
             scroll_y: 0.0,
         })
     };
-    let mut tree = Tree::new(widget());
+    let mut tree = Tree::new(&widget());
     tree.state.downcast_mut::<InputState>().focused = true;
     tree.diff(&mut widget());
     assert!(tree.state.downcast_ref::<InputState>().focused);

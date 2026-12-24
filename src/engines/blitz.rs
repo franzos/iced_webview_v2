@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::keyboard;
@@ -15,22 +15,33 @@ use blitz_html::HtmlDocument;
 use blitz_net::Provider;
 use blitz_paint::paint_scene;
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, KeyState,
-    MouseEventButton, MouseEventButtons, PointerCoords, PointerDetails, UiEvent,
+    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
+    BlitzWheelPhase, BlitzWheelSource, KeyState, MouseEventButton, MouseEventButtons,
+    PointerCoords, PointerDetails, UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
-use blitz_traits::net::NetProvider;
+use blitz_traits::net::{AbortController, AbortSignal, Method, NetProvider};
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
+use blitz_traits::time::Timestamp;
 use cursor_icon::CursorIcon;
-use keyboard_types::Modifiers;
-use smol_str::SmolStr;
+use keyboard_types::{Code, Key, Location, Modifiers};
+
+/// The time on the clock all documents share. Without it, any two clicks on the same spot
+/// would count as a double click.
+fn now() -> Timestamp {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    Timestamp::from_duration(START.elapsed())
+}
 
 /// Captures link clicks from the Blitz document.
 struct LinkCapture(Arc<Mutex<Option<String>>>);
 
 impl NavigationProvider for LinkCapture {
     fn navigate_to(&self, options: NavigationOptions) {
-        *self.0.lock().unwrap() = Some(options.url.to_string());
+        // A link is followed with GET, so a form sent with POST would lose its content.
+        if options.method == Method::GET {
+            *self.0.lock().unwrap() = Some(options.url.to_string());
+        }
     }
 }
 
@@ -53,6 +64,8 @@ impl ShellProvider for WebviewShell {
 struct BlitzView {
     document: Option<HtmlDocument>,
     net_provider: Arc<dyn NetProvider>,
+    /// Ends the requests of the document.
+    abort: AbortController,
     nav_capture: Arc<Mutex<Option<String>>>,
     cursor_icon: Arc<Mutex<CursorIcon>>,
     redraw_requested: Arc<AtomicBool>,
@@ -67,12 +80,10 @@ struct BlitzView {
     /// Tracked across CursorMoved events so PointerMove dispatches carry
     /// accurate button state — Blitz uses it to detect drag-selection.
     mouse_buttons: MouseEventButtons,
-    /// Deadline for draining resources after goto(). blitz_net fetches
-    /// sub-resources (images, CSS) asynchronously; we need to call resolve()
-    /// periodically to pick them up. Once the deadline passes we stop
-    /// polling (resolve is expensive for large documents).
+    /// Until when the view is rendered periodically, which picks up the images and
+    /// stylesheets that blitz_net fetched. Resolving large documents is expensive.
     resource_deadline: Option<Instant>,
-    /// Last time resolve() ran during the drain phase.
+    /// When the last of these renders was due.
     last_resolve: Instant,
     size: Size<u32>,
     scale: f32,
@@ -142,6 +153,34 @@ fn physical_size(size: Size<u32>, scale: f32) -> (u32, u32) {
     (physical(size.width), physical(size.height))
 }
 
+/// A mouse event at a point relative to the view.
+fn pointer_event(
+    doc: &HtmlDocument,
+    point: Point,
+    button: MouseEventButton,
+    buttons: MouseEventButtons,
+) -> BlitzPointerEvent {
+    let scroll = doc.viewport_scroll();
+    BlitzPointerEvent {
+        id: BlitzPointerId::MOUSE,
+        is_primary: true,
+        coords: PointerCoords {
+            page_x: point.x + scroll.x as f32,
+            page_y: point.y + scroll.y as f32,
+            screen_x: point.x,
+            screen_y: point.y,
+            client_x: point.x,
+            client_y: point.y,
+        },
+        button,
+        buttons,
+        mods: Modifiers::empty(),
+        details: PointerDetails::default(),
+        element: Default::default(),
+        active_pointers: Default::default(),
+    }
+}
+
 /// Parse HTML into a Blitz document with the given configuration.
 #[allow(clippy::too_many_arguments)]
 fn create_document(
@@ -153,6 +192,7 @@ fn create_document(
     size: Size<u32>,
     scale: f32,
     color_scheme: ColorScheme,
+    abort: AbortSignal,
 ) -> HtmlDocument {
     let (phys_w, phys_h) = physical_size(size, scale);
 
@@ -166,12 +206,12 @@ fn create_document(
         navigation_provider: Some(Arc::clone(nav) as Arc<dyn NavigationProvider>),
         shell_provider: Some(Arc::clone(shell) as Arc<dyn ShellProvider>),
         viewport: Some(Viewport::new(phys_w, phys_h, scale, color_scheme)),
+        abort_signal: Some(abort),
+        time_origin: now(),
         ..Default::default()
     };
 
-    let mut doc = HtmlDocument::from_html(html, config);
-    doc.resolve(0.0);
-    doc
+    HtmlDocument::from_html(html, config)
 }
 
 /// Paint the visible viewport into a `vello::Scene` and publish it for the
@@ -185,11 +225,10 @@ fn render_view(view: &mut BlitzView) {
 
     let mut scene = vello::Scene::new();
     if let Some(doc) = view.document.as_mut() {
-        // Apply pending style/layout invalidation (e.g. :hover changes from
-        // recent pointer events) before painting. Without this, hover styles
-        // wouldn't appear until the next periodic resource resolve tick.
-        doc.resolve(0.0);
+        // Applies loaded resources, hover styles, a new size and the state of animations.
+        doc.resolve_and_settle(now(), None);
         let mut painter = VelloScenePainter::new(&mut scene);
+        // From beta.8 on, the third argument is a zoom on top of the scale and has to be 1.0.
         paint_scene(&mut painter, doc, view.scale as f64, width, height, 0, 0);
     }
 
@@ -202,12 +241,10 @@ fn render_view(view: &mut BlitzView) {
     view.last_frame = ImageInfo::blank(1, 1);
 }
 
-/// How long to keep draining resources after goto(), giving sub-resources
-/// ~30s to arrive.
+/// How long to wait for the resources of a new page.
 const RESOURCE_DRAIN_WINDOW: Duration = Duration::from_secs(30);
 
-/// Minimum interval between resolve() calls during the drain phase.
-/// resolve() is expensive (full Stylo + Taffy layout pass), so we throttle it.
+/// Interval between the renders that pick up resources.
 const RESOLVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Extract the `<title>` text. Blitz has no JavaScript, so the title is
@@ -216,13 +253,6 @@ fn document_title(doc: &HtmlDocument) -> String {
     doc.find_title_node()
         .map(|node| node.text_content().trim().to_string())
         .unwrap_or_default()
-}
-
-/// Drain completed resource fetches and re-resolve the document.
-fn drain_and_resolve(view: &mut BlitzView) {
-    if let Some(ref mut doc) = view.document {
-        doc.resolve(0.0);
-    }
 }
 
 impl Engine for Blitz {
@@ -247,15 +277,17 @@ impl Engine for Blitz {
             if view.redraw_requested.swap(false, Ordering::AcqRel) {
                 view.needs_render = true;
             }
+            // Blitz doesn't request redraws while animating.
+            if view.document.as_ref().is_some_and(|doc| doc.is_animating()) {
+                view.needs_render = true;
+            }
             if let Some(deadline) = view.resource_deadline {
                 let now = Instant::now();
                 if now >= deadline {
                     view.resource_deadline = None;
-                    drain_and_resolve(view);
                     view.needs_render = true;
                 } else if now.duration_since(view.last_resolve) >= RESOLVE_INTERVAL {
                     view.last_resolve = now;
-                    drain_and_resolve(view);
                     view.needs_render = true;
                 }
             }
@@ -300,6 +332,7 @@ impl Engine for Blitz {
             None => (String::new(), String::new()),
         };
 
+        let abort = AbortController::default();
         let document = if !html.is_empty() {
             Some(create_document(
                 &html,
@@ -310,6 +343,7 @@ impl Engine for Blitz {
                 size,
                 self.scale_factor,
                 self.color_scheme,
+                abort.signal.clone(),
             ))
         } else {
             None
@@ -321,6 +355,7 @@ impl Engine for Blitz {
         let mut view = BlitzView {
             document,
             net_provider: net,
+            abort,
             nav_capture,
             cursor_icon,
             redraw_requested,
@@ -342,7 +377,9 @@ impl Engine for Blitz {
     }
 
     fn remove_view(&mut self, id: ViewId) {
-        self.views.remove(id);
+        if let Some(view) = self.views.remove(id) {
+            view.abort.abort();
+        }
     }
 
     fn has_view(&self, id: ViewId) -> bool {
@@ -357,11 +394,7 @@ impl Engine for Blitz {
         for view in self.views.values_mut() {
             view.size = size;
             if let Some(ref mut doc) = view.document {
-                let scale = view.scale;
-                let mut vp = doc.viewport_mut();
-                vp.window_size = physical_size(size, scale);
-                drop(vp);
-                doc.resolve(0.0);
+                doc.viewport_mut().window_size = physical_size(size, view.scale);
             }
             view.needs_render = true;
         }
@@ -378,8 +411,6 @@ impl Engine for Blitz {
                 let mut vp = doc.viewport_mut();
                 vp.window_size = physical_size(view.size, scale);
                 vp.set_hidpi_scale(scale);
-                drop(vp);
-                doc.resolve(0.0);
             }
             view.needs_render = true;
         }
@@ -391,12 +422,12 @@ impl Engine for Blitz {
         };
         if let Some(ref mut doc) = view.document {
             if let Some(ke) = iced_keyboard_to_blitz(event) {
-                let ui_event = if ke.state == KeyState::Pressed {
-                    UiEvent::KeyDown(ke)
+                let data = if ke.state == KeyState::Pressed {
+                    UiEventData::KeyDown(ke)
                 } else {
-                    UiEvent::KeyUp(ke)
+                    UiEventData::KeyUp(ke)
                 };
-                doc.handle_ui_event(ui_event);
+                doc.handle_ui_event(UiEvent::new(data, now()));
             }
         }
     }
@@ -425,25 +456,8 @@ impl Engine for Blitz {
                 view.mouse_buttons |= mask;
                 let buttons = view.mouse_buttons;
                 if let Some(ref mut doc) = view.document {
-                    let doc_y = point.y + doc.viewport_scroll().y as f32;
-                    doc.handle_ui_event(UiEvent::PointerDown(BlitzPointerEvent {
-                        id: BlitzPointerId::Mouse,
-                        is_primary: true,
-                        coords: PointerCoords {
-                            page_x: point.x,
-                            page_y: doc_y,
-                            screen_x: point.x,
-                            screen_y: point.y,
-                            client_x: point.x,
-                            client_y: point.y,
-                        },
-                        button,
-                        buttons,
-                        mods: Modifiers::empty(),
-                        details: PointerDetails::default(),
-                        element: Default::default(),
-                        active_pointers: Default::default(),
-                    }));
+                    let event = pointer_event(doc, point, button, buttons);
+                    doc.handle_ui_event(UiEvent::new(UiEventData::PointerDown(event), now()));
                 }
             }
             mouse::Event::CursorMoved { .. } => {
@@ -452,27 +466,10 @@ impl Engine for Blitz {
                 };
                 let buttons = view.mouse_buttons;
                 if let Some(ref mut doc) = view.document {
-                    let doc_y = point.y + doc.viewport_scroll().y as f32;
                     // Dispatch as PointerMove (not direct set_hover_to) so
                     // Blitz handles drag-selection logic when a button is held.
-                    doc.handle_ui_event(UiEvent::PointerMove(BlitzPointerEvent {
-                        id: BlitzPointerId::Mouse,
-                        is_primary: true,
-                        coords: PointerCoords {
-                            page_x: point.x,
-                            page_y: doc_y,
-                            screen_x: point.x,
-                            screen_y: point.y,
-                            client_x: point.x,
-                            client_y: point.y,
-                        },
-                        button: MouseEventButton::Main,
-                        buttons,
-                        mods: Modifiers::empty(),
-                        details: PointerDetails::default(),
-                        element: Default::default(),
-                        active_pointers: Default::default(),
-                    }));
+                    let event = pointer_event(doc, point, MouseEventButton::Main, buttons);
+                    doc.handle_ui_event(UiEvent::new(UiEventData::PointerMove(event), now()));
                 }
                 let doc_cursor = view.document.as_ref().and_then(|d| d.get_cursor());
                 let shell_cursor = *view.cursor_icon.lock().unwrap();
@@ -498,31 +495,16 @@ impl Engine for Blitz {
                 view.mouse_buttons.remove(mask);
                 let buttons = view.mouse_buttons;
                 if let Some(ref mut doc) = view.document {
-                    let doc_y = point.y + doc.viewport_scroll().y as f32;
-                    doc.handle_ui_event(UiEvent::PointerUp(BlitzPointerEvent {
-                        id: BlitzPointerId::Mouse,
-                        is_primary: true,
-                        coords: PointerCoords {
-                            page_x: point.x,
-                            page_y: doc_y,
-                            screen_x: point.x,
-                            screen_y: point.y,
-                            client_x: point.x,
-                            client_y: point.y,
-                        },
-                        button,
-                        buttons,
-                        mods: Modifiers::empty(),
-                        details: PointerDetails::default(),
-                        element: Default::default(),
-                        active_pointers: Default::default(),
-                    }));
+                    let event = pointer_event(doc, point, button, buttons);
+                    doc.handle_ui_event(UiEvent::new(UiEventData::PointerUp(event), now()));
                 }
             }
             mouse::Event::CursorLeft => {
                 if let Some(view) = self.views.get_mut(id) {
+                    let buttons = view.mouse_buttons;
                     if let Some(ref mut doc) = view.document {
-                        doc.clear_hover();
+                        let event = pointer_event(doc, point, MouseEventButton::Main, buttons);
+                        doc.handle_ui_event(UiEvent::new(UiEventData::PointerLeave(event), now()));
                     }
                     view.cursor = Interaction::Idle;
                 }
@@ -541,15 +523,21 @@ impl Engine for Blitz {
 
         // iced and Blitz agree on sign: positive y = scroll up. Blitz
         // clamps to the document bounds and calls request_redraw internally.
-        let delta = match delta {
-            mouse::ScrollDelta::Lines { x, y } => {
-                BlitzWheelDelta::Pixels(x as f64 * 40.0, y as f64 * 40.0)
-            }
-            mouse::ScrollDelta::Pixels { x, y } => BlitzWheelDelta::Pixels(x as f64, y as f64),
+        let (delta, source) = match delta {
+            mouse::ScrollDelta::Lines { x, y } => (
+                BlitzWheelDelta::Pixels(x as f64 * 40.0, y as f64 * 40.0),
+                BlitzWheelSource::Wheel,
+            ),
+            mouse::ScrollDelta::Pixels { x, y } => (
+                BlitzWheelDelta::Pixels(x as f64, y as f64),
+                BlitzWheelSource::Unknown,
+            ),
         };
 
-        doc.handle_ui_event(UiEvent::Wheel(BlitzWheelEvent {
+        let event = BlitzWheelEvent {
             delta,
+            phase: BlitzWheelPhase::default(),
+            source,
             coords: PointerCoords {
                 page_x: 0.0,
                 page_y: 0.0,
@@ -561,7 +549,8 @@ impl Engine for Blitz {
             buttons: MouseEventButtons::None,
             mods: Modifiers::empty(),
             element: Default::default(),
-        }));
+        };
+        doc.handle_ui_event(UiEvent::new(UiEventData::Wheel(event), now()));
     }
 
     fn goto(&mut self, id: ViewId, page_type: PageType) {
@@ -578,6 +567,7 @@ impl Engine for Blitz {
                 });
                 let net = new_net_provider();
                 view.net_provider = Arc::clone(&net);
+                std::mem::take(&mut view.abort).abort();
 
                 let doc = create_document(
                     &html,
@@ -588,6 +578,7 @@ impl Engine for Blitz {
                     view.size,
                     view.scale,
                     color_scheme,
+                    view.abort.signal.clone(),
                 );
                 view.title = document_title(&doc);
                 view.document = Some(doc);
@@ -605,9 +596,6 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
-        if let Some(ref mut doc) = view.document {
-            doc.resolve(0.0);
-        }
         view.needs_render = true;
     }
 
@@ -667,35 +655,16 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return false;
         };
-        let doc = match view.document.as_ref() {
-            Some(d) => d,
-            None => return false,
+        let Some(ref mut doc) = view.document else {
+            return false;
         };
+        let found = doc.scroll_to_fragment(fragment);
+        view.needs_render |= found;
+        found
+    }
 
-        // Try #id first (fast HashMap lookup), then [name="fragment"] via CSS selector.
-        let node_id = doc.get_element_by_id(fragment).or_else(|| {
-            let quoted = fragment.replace('\\', "\\\\").replace('"', "\\\"");
-            doc.query_selector(&format!("[name=\"{quoted}\"]"))
-                .ok()
-                .flatten()
-        });
-
-        if let Some(nid) = node_id {
-            if let Some(node) = doc.get_node(nid) {
-                let pos = node.absolute_position(0.0, 0.0);
-                let target_y = pos.y.max(0.0) as f64;
-                if let Some(ref mut doc) = view.document {
-                    doc.set_viewport_scroll(blitz_dom::Point {
-                        x: 0.0,
-                        y: target_y,
-                    });
-                }
-                view.needs_render = true;
-                return true;
-            }
-        }
-
-        false
+    fn get_selected_text(&self, id: ViewId) -> Option<String> {
+        self.views.get(id)?.document.as_ref()?.get_selected_text()
     }
 
     fn take_anchor_click(&mut self, id: ViewId) -> Option<String> {
@@ -704,97 +673,62 @@ impl Engine for Blitz {
 }
 
 fn iced_keyboard_to_blitz(event: keyboard::Event) -> Option<BlitzKeyEvent> {
-    use keyboard_types::{Code, Key, Location};
-
-    let (state, iced_key, iced_mods) = match event {
-        keyboard::Event::KeyPressed { key, modifiers, .. } => (KeyState::Pressed, key, modifiers),
-        keyboard::Event::KeyReleased { key, modifiers, .. } => (KeyState::Released, key, modifiers),
-        _ => return None,
+    let (keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        location,
+        modifiers,
+        ..
+    }
+    | keyboard::Event::KeyReleased {
+        key,
+        modified_key,
+        physical_key,
+        location,
+        modifiers,
+    }) = &event
+    else {
+        return None;
     };
 
-    let kt_key = iced_key_to_blitz_key(&iced_key)?;
-
-    let mut mods = Modifiers::empty();
-    if iced_mods.shift() {
-        mods |= Modifiers::SHIFT;
+    let shortcut = modifiers
+        .command()
+        .then(|| key.to_latin(*physical_key))
+        .flatten();
+    // Blitz would delete the text without a clipboard to put it on.
+    if shortcut == Some('x') {
+        return None;
     }
-    if iced_mods.control() {
-        mods |= Modifiers::CONTROL;
-    }
-    if iced_mods.alt() {
-        mods |= Modifiers::ALT;
-    }
-    if iced_mods.logo() {
-        mods |= Modifiers::META;
-    }
-
-    let text = if state == KeyState::Pressed {
-        match &kt_key {
-            Key::Character(s) => Some(SmolStr::new(s)),
-            _ => None,
+    let (state, text, is_auto_repeating) = match &event {
+        keyboard::Event::KeyPressed { text, repeat, .. } => {
+            (KeyState::Pressed, text.clone(), *repeat)
         }
-    } else {
-        None
+        _ => (KeyState::Released, None, false),
+    };
+    let space = keyboard::Key::Named(keyboard::key::Named::Space);
+    let key = match (shortcut, &text) {
+        (Some(c), _) => Key::Character(c.to_string()),
+        // A dead key followed by space is reported as space, with the accent as its text.
+        (None, Some(text)) if *modified_key == space => Key::Character(text.to_string()),
+        _ => super::keys::key(modified_key)?,
     };
 
     Some(BlitzKeyEvent {
-        key: kt_key,
+        key,
         code: Code::Unidentified,
-        modifiers: mods,
-        location: Location::Standard,
-        is_auto_repeating: false,
+        modifiers: super::keys::modifiers(*modifiers),
+        location: match location {
+            keyboard::Location::Standard => Location::Standard,
+            keyboard::Location::Left => Location::Left,
+            keyboard::Location::Right => Location::Right,
+            keyboard::Location::Numpad => Location::Numpad,
+        },
+        is_auto_repeating,
         is_composing: false,
         state,
         text,
     })
-}
-
-fn iced_key_to_blitz_key(key: &keyboard::Key) -> Option<keyboard_types::Key> {
-    use keyboard::key::Named;
-
-    match key {
-        keyboard::Key::Character(s) => Some(keyboard_types::Key::Character(s.to_string())),
-        keyboard::Key::Named(named) => {
-            let k = match named {
-                Named::Enter => keyboard_types::Key::Enter,
-                Named::Tab => keyboard_types::Key::Tab,
-                Named::Space => keyboard_types::Key::Character(" ".to_string()),
-                Named::Backspace => keyboard_types::Key::Backspace,
-                Named::Delete => keyboard_types::Key::Delete,
-                Named::Escape => keyboard_types::Key::Escape,
-                Named::Insert => keyboard_types::Key::Insert,
-                Named::CapsLock => keyboard_types::Key::CapsLock,
-                Named::NumLock => keyboard_types::Key::NumLock,
-                Named::ScrollLock => keyboard_types::Key::ScrollLock,
-                Named::Pause => keyboard_types::Key::Pause,
-                Named::PrintScreen => keyboard_types::Key::PrintScreen,
-                Named::ContextMenu => keyboard_types::Key::ContextMenu,
-                Named::ArrowDown => keyboard_types::Key::ArrowDown,
-                Named::ArrowLeft => keyboard_types::Key::ArrowLeft,
-                Named::ArrowRight => keyboard_types::Key::ArrowRight,
-                Named::ArrowUp => keyboard_types::Key::ArrowUp,
-                Named::End => keyboard_types::Key::End,
-                Named::Home => keyboard_types::Key::Home,
-                Named::PageDown => keyboard_types::Key::PageDown,
-                Named::PageUp => keyboard_types::Key::PageUp,
-                Named::F1 => keyboard_types::Key::F1,
-                Named::F2 => keyboard_types::Key::F2,
-                Named::F3 => keyboard_types::Key::F3,
-                Named::F4 => keyboard_types::Key::F4,
-                Named::F5 => keyboard_types::Key::F5,
-                Named::F6 => keyboard_types::Key::F6,
-                Named::F7 => keyboard_types::Key::F7,
-                Named::F8 => keyboard_types::Key::F8,
-                Named::F9 => keyboard_types::Key::F9,
-                Named::F10 => keyboard_types::Key::F10,
-                Named::F11 => keyboard_types::Key::F11,
-                Named::F12 => keyboard_types::Key::F12,
-                _ => return None,
-            };
-            Some(k)
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -829,5 +763,175 @@ mod tests {
         engine.request_render(id);
         assert_ne!(generation(&engine, id), page);
         assert_eq!(size(&engine, id), Some((42, 25)));
+    }
+
+    use iced::keyboard::key::{Code as KeyCode, Named, Physical};
+    use iced::keyboard::{Key as IcedKey, Modifiers as IcedModifiers};
+
+    /// A press of a key, `modified` being what it stands for with Shift or AltGr held.
+    fn press(key: IcedKey, modified: IcedKey, modifiers: IcedModifiers) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key,
+            modified_key: modified,
+            physical_key: Physical::Code(KeyCode::KeyX),
+            location: keyboard::Location::Numpad,
+            modifiers,
+            text: None,
+            repeat: true,
+        }
+    }
+
+    fn character(key: &str) -> IcedKey {
+        IcedKey::Character(key.into())
+    }
+
+    fn page(html: &str) -> (Blitz, ViewId) {
+        let mut engine = Blitz::default();
+        let page = PageType::Html(html.to_string());
+        let id = engine.new_view(Size::new(400, 300), Some(page));
+        (engine, id)
+    }
+
+    fn mouse(engine: &mut Blitz, id: ViewId, x: f32, event: mouse::Event) {
+        engine.handle_mouse_event(id, Point::new(x, 10.0), event);
+    }
+
+    fn click(engine: &mut Blitz, id: ViewId, x: f32) {
+        let button = mouse::Button::Left;
+        mouse(engine, id, x, mouse::Event::ButtonPressed(button));
+        mouse(engine, id, x, mouse::Event::ButtonReleased(button));
+        engine.request_render(id);
+    }
+
+    fn input_text(engine: &Blitz, id: ViewId) -> String {
+        let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+        let input = doc.query_selector("input").unwrap().unwrap();
+        let input = doc.get_node(input).unwrap().element_data().unwrap();
+        let input = input.text_input_data().unwrap();
+        input.editor.raw_text().to_string()
+    }
+
+    const MOVED: mouse::Event = mouse::Event::CursorMoved {
+        position: Point::ORIGIN,
+    };
+
+    #[test]
+    fn keys_are_typed_with_their_modifiers() {
+        let event = |key, modified, modifiers| {
+            iced_keyboard_to_blitz(press(character(key), character(modified), modifiers))
+        };
+        let shift = event("a", "A", IcedModifiers::SHIFT).unwrap();
+        assert_eq!(shift.key, Key::Character("A".to_string()));
+        assert_eq!(shift.modifiers, Modifiers::SHIFT);
+        assert_eq!(shift.location, Location::Numpad);
+        assert!(shift.is_auto_repeating);
+
+        let mut accent = press(
+            IcedKey::Named(Named::Space),
+            IcedKey::Named(Named::Space),
+            IcedModifiers::empty(),
+        );
+        if let keyboard::Event::KeyPressed { text, .. } = &mut accent {
+            *text = Some("'".into());
+        }
+        let accent = iced_keyboard_to_blitz(accent).unwrap();
+        assert_eq!(accent.key, Key::Character("'".to_string()));
+
+        // Shortcuts work on other layouts, here with a Cyrillic key. Cutting does nothing.
+        let command = IcedModifiers::COMMAND;
+        assert!(event("ч", "ч", command).is_none());
+        assert!(event("x", "X", command | IcedModifiers::SHIFT).is_none());
+        let all = event("a", "a", command).unwrap();
+        assert_eq!(all.key, Key::Character("a".to_string()));
+    }
+
+    #[test]
+    fn typing_into_a_text_field() {
+        let (mut engine, id) =
+            page("<style>body{margin:0}</style><input style='width:300px;height:30px'>");
+        click(&mut engine, id, 20.0);
+
+        let none = IcedModifiers::empty();
+        let named = |named| IcedKey::Named(named);
+        let mut send = |key: IcedKey, modified: IcedKey, modifiers| {
+            engine.handle_keyboard_event(id, press(key, modified, modifiers));
+            input_text(&engine, id)
+        };
+        send(character("a"), character("A"), IcedModifiers::SHIFT);
+        send(character("a"), character("a"), none);
+        let text = send(character("2"), character("@"), IcedModifiers::SHIFT);
+        assert_eq!(text, "Aa@");
+        assert_eq!(send(named(Named::Space), named(Named::Space), none), "Aa@ ");
+        let shift = IcedModifiers::SHIFT;
+        send(named(Named::ArrowLeft), named(Named::ArrowLeft), shift);
+        assert_eq!(send(character("b"), character("b"), none), "Aa@b");
+
+        send(character("a"), character("a"), IcedModifiers::COMMAND);
+        for key in ["x", "c", "v"] {
+            let text = send(character(key), character(key), IcedModifiers::COMMAND);
+            assert_eq!(text, "Aa@b", "{key}");
+        }
+        assert_eq!(send(character("c"), character("c"), none), "c");
+    }
+
+    #[test]
+    fn selected_text() {
+        let (mut engine, id) = page("<style>body{margin:0}</style><p style='margin:0'>some words");
+        assert_eq!(engine.get_selected_text(id), None);
+        let button = mouse::Button::Left;
+        mouse(&mut engine, id, 0.0, mouse::Event::ButtonPressed(button));
+        for x in [10.0, 200.0, 390.0] {
+            mouse(&mut engine, id, x, MOVED);
+        }
+        mouse(&mut engine, id, 390.0, mouse::Event::ButtonReleased(button));
+        let selected = engine.get_selected_text(id);
+        assert_eq!(selected.as_deref(), Some("some words"));
+    }
+
+    #[test]
+    fn slow_clicks_are_no_double_click() {
+        let (mut engine, id) = page(
+            "<style>body{margin:0}</style>\
+             <input value='some words' style='width:300px;height:30px'>",
+        );
+        click(&mut engine, id, 20.0);
+        std::thread::sleep(Duration::from_millis(600));
+        click(&mut engine, id, 20.0);
+        let key = character("-");
+        engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::empty()));
+        // A double click would have selected the word that is typed over.
+        assert_eq!(input_text(&engine, id).len(), "some words-".len());
+    }
+
+    #[test]
+    fn only_get_is_navigated() {
+        for (method, expected) in [("get", Some("https://a.test/?q=x")), ("post", None)] {
+            let (mut engine, id) = page(&format!(
+                "<style>body{{margin:0}}</style><form action='https://a.test/' method={method}>\
+                 <input type=hidden name=q value=x><button style='width:90px;height:30px'>go"
+            ));
+            click(&mut engine, id, 20.0);
+            let clicked = engine.take_anchor_click(id);
+            assert_eq!(clicked.as_deref(), expected, "{method}");
+        }
+    }
+
+    #[test]
+    fn page_is_redrawn_while_it_animates() {
+        for (duration, animating) in [("60s", true), ("50ms", false)] {
+            let (mut engine, id) = page(&format!(
+                "<style>@keyframes in{{from{{opacity:0}}to{{opacity:1}}}}\
+                 p{{animation:in {duration}}}</style><p>x"
+            ));
+            engine.views.get_mut(id).unwrap().resource_deadline = None;
+            std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..10 {
+                engine.update();
+                engine.render();
+            }
+            engine.update();
+            let dirty = engine.views.get(id).unwrap().needs_render;
+            assert_eq!(dirty, animating, "{duration}");
+        }
     }
 }

@@ -11,6 +11,9 @@
              (gnu packages vulkan)
              (gnu packages fontutils)
              (gnu packages gl)
+             (gnu packages cmake)
+             (gnu packages python)
+             (gnu packages assembly)
              (gnu packages gdb))
 
 (define openssl-with-dir
@@ -38,5 +41,8 @@
        fontconfig
        mesa
        gnu-make
+       cmake
+       python
+       nasm
        gdb
        openssl-with-dir))

@@ -23,7 +23,7 @@ jobs:
       with:
         components: rustfmt, clippy
     - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+      run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev cmake python3 nasm
     - name: Format
       run: cargo fmt --check
     - name: Clippy (default/litehtml)

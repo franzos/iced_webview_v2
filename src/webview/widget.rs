@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use iced::advanced::widget::{tree, Tree};
+use iced::advanced::widget::{tree, Meta, Tree};
 use iced::advanced::{image, layout, renderer, Layout, Shell, Widget};
 use iced::mouse::{self, Interaction};
 use iced::widget::Action;
@@ -248,18 +248,16 @@ where
     // Writing it to a texture spares iced's image cache a new entry per frame.
     #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
     if engine.get_content_height(id) <= 0.0 {
-        return shader::Shader::new(ShaderProgram {
+        let shader = shader::Shader::new(ShaderProgram {
             input,
             image: engine.get_view(id),
             #[cfg(feature = "blitz")]
             gpu_frame: engine.gpu_frame(id),
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        });
+        return iced::Widget::boxed(shader.width(Length::Fill).height(Length::Fill));
     }
 
-    Element::new(ImageWidget {
+    iced::Widget::boxed(ImageWidget {
         input,
         image: engine.get_view(id),
         selection_rects: engine.get_selection_rects(id),
@@ -274,6 +272,8 @@ struct ImageWidget<'a, F> {
     selection_rects: &'a [[f32; 4]],
     scroll_y: f32,
 }
+
+impl<F> Meta for ImageWidget<'_, F> {}
 
 impl<A, F, Theme, Renderer> Widget<A, Theme, Renderer> for ImageWidget<'_, F>
 where
@@ -292,13 +292,8 @@ where
         Size::new(Length::Fill, Length::Fill)
     }
 
-    fn layout(
-        &mut self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::Node::new(limits.max())
+    fn layout(&mut self, tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) {
+        tree.size = limits.max;
     }
 
     fn draw(
@@ -307,7 +302,7 @@ where
         renderer: &mut Renderer,
         _theme: &Theme,
         _style: &renderer::Style,
-        layout: Layout<'_>,
+        layout: Layout,
         _cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
@@ -358,7 +353,7 @@ where
         &mut self,
         tree: &mut Tree,
         event: &Event,
-        layout: Layout<'_>,
+        layout: Layout,
         cursor: mouse::Cursor,
         renderer: &Renderer,
         shell: &mut Shell<'_, A>,
@@ -383,7 +378,7 @@ where
     fn mouse_interaction(
         &self,
         _tree: &Tree,
-        layout: Layout<'_>,
+        layout: Layout,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,

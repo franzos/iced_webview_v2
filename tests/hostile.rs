@@ -106,7 +106,67 @@ const CASES: &[Case] = &[
             assert_peak(750);
         },
     },
+    // Without a base URL, neither resource has an address.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz rel",
+        fixed: true,
+        run: || assert_paints("<img src=\"logo.png\"><p>x"),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz link",
+        fixed: true,
+        run: || assert_paints("<link rel=stylesheet href=\"a.css\"><p>x"),
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz badurl",
+        fixed: true,
+        run: || assert_paints("<img src=\"http://[\"><p>x"),
+    },
+    // The patterns b and c refer to each other.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz svgloop",
+        fixed: true,
+        run: || {
+            let pattern = |id, href| {
+                format!("<pattern id='{id}' width='5' height='5' xlink:href='#{href}'/>")
+            };
+            assert_paints(&format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' \
+                 xmlns:xlink='http://www.w3.org/1999/xlink' width='50' height='50'>\
+                 <defs>{}{}{}</defs>\
+                 <rect width='50' height='50' fill='url(#a)'/></svg><p>x",
+                pattern("a", "b"),
+                pattern("b", "c"),
+                pattern("c", "b"),
+            ));
+        },
+    },
 ];
+
+/// Blitz has no content height, so this looks for the text that every case ends with.
+#[cfg(feature = "blitz")]
+fn assert_paints(html: &str) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let (engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    let handle = engine.gpu_frame(id).unwrap();
+    let frame = handle.lock().unwrap();
+    assert!(
+        !frame
+            .as_ref()
+            .unwrap()
+            .scene
+            .encoding()
+            .resources
+            .glyphs
+            .is_empty(),
+        "no text painted"
+    );
+}
 
 #[cfg(feature = "litehtml")]
 fn litehtml(html: &str, scale: f32) -> f32 {

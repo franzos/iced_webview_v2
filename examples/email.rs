@@ -1,6 +1,6 @@
 use iced::{
     widget::{column, text},
-    Element, Subscription, Task,
+    Element, Subscription, Task, Widget,
 };
 use iced_webview::{Action, PageType, WebView};
 
@@ -151,10 +151,10 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         if !self.ready {
-            return column![text("Loading email...")].into();
+            return column![text("Loading email...")].boxed();
         }
 
-        column![self.webview.view().map(Message::WebView)].into()
+        column![self.webview.view().map(Message::WebView)].boxed()
     }
 
     fn subscription(&self) -> Subscription<Message> {

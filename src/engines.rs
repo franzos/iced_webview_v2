@@ -22,6 +22,9 @@ pub struct GpuFrame {
 #[cfg(feature = "blitz")]
 pub type GpuFrameHandle = Arc<Mutex<Option<GpuFrame>>>;
 
+#[cfg(any(feature = "blitz", feature = "servo"))]
+mod keys;
+
 mod view_manager;
 pub use view_manager::ViewManager;
 

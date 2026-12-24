@@ -33,7 +33,7 @@ Add to your `Cargo.toml` (the library pulls in iced internally, but your app wil
 ```toml
 [dependencies]
 iced_webview_v2 = { git = "https://github.com/franzos/iced_webview_v2" }
-iced = { git = "https://github.com/iced-rs/iced", features = ["advanced", "image", "tokio", "lazy", "wgpu"] }
+iced = { git = "https://github.com/iced-rs/iced", features = ["advanced", "image", "tokio", "wgpu"] }
 ```
 
 The default engine is `litehtml`. To use a different one, disable defaults and pick one:
@@ -45,7 +45,7 @@ iced_webview_v2 = { git = "https://github.com/franzos/iced_webview_v2", default-
 ### Minimal example
 
 ```rust
-use iced::{time, Element, Subscription, Task};
+use iced::{time, Element, Subscription, Task, Widget};
 use iced_webview::{Action, PageType, WebView};
 use std::time::Duration;
 
@@ -90,9 +90,9 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         if self.ready {
-            self.webview.view().map(Message::WebView)
+            self.webview.view().map(Message::WebView).boxed()
         } else {
-            iced::widget::text("Loading...").into()
+            iced::widget::text("Loading...").boxed()
         }
     }
 
@@ -136,7 +136,7 @@ Handled transparently — `webview.view()` returns the right widget type based o
 
 ## Requirements
 
-- Rust 1.90+ (Blitz alpha crates use edition 2024, declared MSRV 1.90)
+- Rust 1.93+, which iced needs, or 1.96+ with Blitz
 - litehtml requires `clang`/`libclang` for building `litehtml-sys`
 - Servo requires `fontconfig`, `make`, `cmake`, `clang` (recent version), and `nasm` at build time
 - CEF downloads the Chromium Embedded Framework binary (~200-300 MB) at build time; requires subprocess handling (see below)
