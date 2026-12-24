@@ -8,7 +8,7 @@ use reqwest::header::ACCEPT;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
-use crate::fetch::{fetch, has_foreign_credentials, LOAD_TIME, MAX_CSS_SIZE, MAX_IMAGE_SIZE};
+use crate::fetch::{fetch, has_foreign_credentials, take, LOAD_TIME, MAX_CSS_SIZE, MAX_IMAGE_SIZE};
 
 /// Max number of requests to run at the same time, for stylesheets and for the rest.
 const MAX_PARALLEL: usize = 8;
@@ -102,11 +102,10 @@ impl Provider {
         if has_foreign_credentials(url, self.page.as_ref()) {
             return Err("credentials for another origin".to_string());
         }
-        let one_less = |left: usize| left.checked_sub(1);
-        self.requests
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_less)
-            .map(|_| ())
-            .map_err(|_| "too many requests".to_string())
+        if !take(&self.requests, 1) {
+            return Err("too many requests".to_string());
+        }
+        Ok(())
     }
 
     async fn load(
@@ -151,11 +150,9 @@ impl Provider {
             return Err("compressed with gzip".to_string());
         }
         let size = unpacked_size(bytes);
-        self.unpacked
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(size)
-            })
-            .map_err(|_| "too large when unpacked".to_string())?;
+        if !take(&self.unpacked, size) {
+            return Err("too large when unpacked".to_string());
+        }
         let svg = std::str::from_utf8(bytes).ok().filter(|_| size == 0);
         if svg.is_some_and(embeds_images) {
             return Err("SVG with embedded images".to_string());

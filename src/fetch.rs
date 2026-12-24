@@ -39,6 +39,16 @@ static HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(||
         .map_err(|e| format!("failed to build HTTP client: {e:?}"))
 });
 
+/// Take an amount from what is left. `false`, and nothing is taken, if it isn't enough.
+pub(crate) fn take(left: &AtomicUsize, amount: usize) -> bool {
+    // The new name, `try_update`, needs a newer Rust than this crate.
+    #[allow(deprecated)]
+    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+        left.checked_sub(amount)
+    })
+    .is_ok()
+}
+
 pub(crate) struct Body {
     /// The URL after redirects, with the fragment of the requested one, and its credentials
     /// if the origin is the same.
@@ -90,11 +100,9 @@ pub(crate) async fn fetch(
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(describe)? {
         if let Some(budget) = budget {
-            budget
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    left.checked_sub(chunk.len())
-                })
-                .map_err(|_| "download budget used up".to_string())?;
+            if !take(budget, chunk.len()) {
+                return Err("download budget used up".to_string());
+            }
         }
         if bytes.len() + chunk.len() > limit {
             return Err(too_large());
