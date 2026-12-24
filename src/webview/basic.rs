@@ -17,24 +17,31 @@ use crate::{engines, PageType, ViewId};
 #[derive(Debug, Clone, PartialEq)]
 /// Handles Actions for Basic webview
 pub enum Action {
-    /// Changes view to the desired view index
+    /// Shows the view with this index
     ChangeView(u32),
-    /// Closes current window & makes last used view the current one
+    /// Closes the current view. Nothing is shown until the next [`Action::ChangeView`], and the
+    /// index of every later view goes down by one.
     CloseCurrentView,
-    /// Closes specific view index
+    /// Closes the view with this index. The index of every later view goes down by one.
     CloseView(u32),
-    /// Creates a new view and makes its index view + 1
+    /// Creates a view behind the existing ones, the first one has index 0. It isn't shown until
+    /// [`Action::ChangeView`].
     CreateView(PageType),
+    /// Servo and CEF only, the others keep no history
     GoBackward,
+    /// Servo and CEF only, the others keep no history
     GoForward,
+    /// Loads a URL in the current view
     GoToUrl(Url),
+    /// Loads the current page again
     Refresh,
     SendKeyboardEvent(keyboard::Event),
     SendMouseEvent(mouse::Event, Point),
-    /// Allows users to control when the browser engine proccesses interactions in subscriptions
+    /// Lets the engine work and draws the current view if it changed. `subscription()` sends it.
     Update,
+    /// Resizes all views. The widget sends it.
     Resize(Size<u32>),
-    /// Copy the current text selection to clipboard
+    /// Hands the selected text to [`WebView::on_copy`]
     CopySelection,
     /// Internal: carries the result of a URL fetch for engines without native URL support.
     /// On success returns `(html, css_cache)`. The String is the URL after redirects, or the
@@ -57,18 +64,20 @@ pub enum Action {
     SetScaleFactor(f32),
 }
 
-/// The Basic WebView widget that creates and shows webview(s).
+/// The Basic WebView widget that creates views and shows one at a time.
 ///
-/// **Important:** You must drive the webview with a periodic [`Action::Update`]
-/// subscription (e.g. via `iced::time::every`). Without it the webview will
-/// never render and the screen stays blank.
+/// **Important:** Use `subscription()`, or send [`Action::Update`] from a timer with CEF. Without
+/// it, Servo and CEF show nothing, and litehtml and Blitz only part of what a page can do, see the
+/// crate documentation.
 ///
 /// ```rust,ignore
 /// fn subscription(&self) -> iced::Subscription<Message> {
-///     iced::time::every(std::time::Duration::from_millis(16))
-///         .map(|_| Message::WebView(Action::Update))
+///     self.webview.subscription().map(Message::WebView)
 /// }
 /// ```
+///
+/// A new view has to be shown with [`Action::ChangeView`], for example when the message of
+/// [`WebView::on_create_view`] arrives. Closing a view shifts the index of every later one.
 pub struct WebView<Engine, Message>
 where
     Engine: engines::Engine,
@@ -144,10 +153,11 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         Self::default()
     }
 
-    /// Override the display scale factor for HiDPI rendering.
-    /// The engine renders at `logical_size * scale_factor` pixels. The library
-    /// auto-detects the window scale factor, so calling this is only needed to
-    /// force a specific value.
+    /// Set the display scale factor for HiDPI rendering.
+    /// The engine renders at `logical_size * scale_factor` pixels.
+    ///
+    /// The widget detects the scale of the window and overwrites this value with it once it's
+    /// drawn.
     pub fn set_scale_factor(&mut self, scale: f32) {
         if (self.scale_factor - scale).abs() <= f32::EPSILON {
             return;
@@ -196,7 +206,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         self
     }
 
-    /// subscribe to url change events
+    /// Subscribe to changes of the current view's URL.
+    ///
+    /// It's `about:blank` for [`PageType::Html`], and for a URL until its first page has arrived.
     pub fn on_url_change(mut self, on_url_change: impl Fn(String) -> Message + 'static) -> Self {
         self.on_url_change = Some(Box::new(on_url_change));
         self
@@ -211,7 +223,11 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         self
     }
 
-    /// Subscribe to copy events (text selection copied via Ctrl+C / Cmd+C)
+    /// Called with the selected text on Ctrl+C / Cmd+C in a focused view, and on
+    /// [`Action::CopySelection`]. The app puts it on the clipboard.
+    ///
+    /// Works with litehtml and Blitz. In Blitz it covers the text of the page, not of text fields.
+    /// Servo and CEF use the system clipboard on their own and don't call this.
     pub fn on_copy(mut self, on_copy: impl Fn(String) -> Message + 'static) -> Self {
         self.on_copy = Some(Box::new(on_copy));
         self
@@ -219,11 +235,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
     /// Provide a mapper from [`Action`] to `Message` so the webview can spawn
     /// async tasks that route back through the iced update loop. **Required**
-    /// for litehtml and blitz engines — without it, URL navigation and image
-    /// loading will not work.
+    /// for litehtml and Blitz: without it, they load no URLs, and litehtml no
+    /// remote images.
     ///
-    /// A clicked link arrives here as [`Action::GoToUrl`]. Pass it to `update`
-    /// to follow it.
+    /// With both, a clicked http(s) link arrives here as [`Action::GoToUrl`]. Pass it to `update`
+    /// to follow it. Links with other schemes, such as `mailto:`, do nothing. Servo and CEF follow
+    /// links on their own.
     pub fn on_action(mut self, mapper: impl Fn(Action) -> Message + Send + Sync + 'static) -> Self {
         self.action_mapper = Some(Arc::new(mapper));
         self
@@ -508,6 +525,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     }
 
     /// Returns webview widget for the current view
+    ///
+    /// A click inside gives the view the keyboard focus, a click outside takes it away. Focus set
+    /// with iced's own operations, such as `iced::widget::operation::focus`, doesn't reach the
+    /// view: it keeps the focus while a text input gets it too, and keys go to both.
+    ///
+    /// Pages without a background are shown on white.
     pub fn view<'a, T: 'a>(&'a self) -> Element<'a, Action, T> {
         let id = match self.get_current_view_id() {
             Some(id) => id,
@@ -528,7 +551,8 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         )
     }
 
-    /// Get the current view's image info for direct rendering
+    /// Get the current view's image info for direct rendering. Blitz draws on the GPU and returns
+    /// a 1x1 image.
     pub fn current_image(&self) -> Option<&crate::ImageInfo> {
         self.get_current_view_id()
             .map(|id| self.engine.get_view(id))
@@ -547,7 +571,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
 #[cfg(feature = "servo")]
 impl<Message: Send + Clone + 'static> WebView<crate::engines::servo::Servo, Message> {
-    /// Event-driven subscription for the Servo engine — yields
+    /// Event-driven subscription for the Servo engine. Yields
     /// [`Action::Update`] whenever Servo wakes the embedder, with a 500ms
     /// fallback tick. Use this in place of a hardcoded `time::every(...)`
     /// timer when running with the `servo` feature.

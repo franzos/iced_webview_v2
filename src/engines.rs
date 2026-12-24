@@ -8,8 +8,7 @@ use iced::mouse::{self, Interaction};
 use iced::Point;
 use iced::Size;
 
-/// A blitz-painted scene ready for direct GPU rasterization via iced's wgpu
-/// device. Replaces the CPU pixel readback of the legacy `ImageInfo` path.
+/// A scene painted by Blitz, which the shader widget draws on iced's wgpu device.
 #[cfg(feature = "blitz")]
 pub struct GpuFrame {
     pub scene: vello::Scene,
@@ -49,9 +48,10 @@ pub mod cef_engine;
 /// Creation of new pages to be of a html type or a url
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum PageType {
-    /// Allows visiting Url web pages
+    /// The page at a URL. litehtml and Blitz load http(s) only, and need `on_action`.
     Url(String),
-    /// Allows custom html web pages
+    /// HTML from the app. Its size isn't limited, see the crate documentation. litehtml loads its
+    /// images, but not the stylesheets it links to or imports.
     Html(String),
 }
 
@@ -72,7 +72,6 @@ pub type ViewId = usize;
 const FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Trait to handle multiple browser engines
-/// Currently only supports cpu renders via pixel_buffer
 /// Passing a View id that does not exist is handled gracefully (no-op / defaults)
 pub trait Engine {
     /// Used to do work in the actual browser engine
@@ -129,7 +128,7 @@ pub trait Engine {
     fn get_title(&self, id: ViewId) -> String;
     /// Gets current cursor status from view
     fn get_cursor(&self, id: ViewId) -> Interaction;
-    /// Gets CPU-rendered webview
+    /// Gets the frame drawn on the CPU. Blitz draws on the GPU and returns a 1x1 image.
     fn get_view(&self, id: ViewId) -> &ImageInfo;
 
     /// Current vertical scroll offset (logical pixels).

@@ -309,8 +309,12 @@ impl Drop for LitehtmlView {
 
 /// CPU-based HTML rendering engine backed by litehtml.
 ///
-/// No URL navigation, no keyboard input, no JavaScript.
-/// Uses `litehtml::pixbuf::PixbufContainer` for software rasterization.
+/// No JavaScript, history or text input. It draws the whole page into one image, so scrolling
+/// doesn't redraw it. A page is cut at 32,768 px, or earlier if the image would exceed 256 MiB.
+///
+/// Images load over http(s) and from `data:` URLs, up to 128 images and 64 MB per page.
+/// Stylesheets that a page links to, and the ones those import, load for [`PageType::Url`] only.
+/// While remote content is off, only `data:` images load.
 pub struct Litehtml {
     views: ViewManager<LitehtmlView>,
     scale_factor: f32,

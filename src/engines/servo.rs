@@ -217,7 +217,10 @@ struct ServoView {
 ///
 /// Servo handles its own networking, scrolling, and JavaScript execution.
 /// Rendering is software-based via `SoftwareRenderingContext`, producing RGBA
-/// pixel buffers that map directly to iced's image widget.
+/// pixel buffers that are uploaded to a texture. It needs iced's `wgpu` renderer.
+///
+/// Servo allows one instance per process, so creating a second `Servo` panics. Links with
+/// `target=_blank` and `window.open()` do nothing.
 ///
 /// ## Security
 ///
@@ -263,8 +266,7 @@ pub struct Servo {
 }
 
 impl Default for Servo {
-    /// Panics if the rendering context cannot be created — see
-    /// [`Servo::try_new`].
+    /// Panics if [`Servo::try_new`] fails.
     fn default() -> Self {
         Self::try_new().expect("failed to initialize Servo engine")
     }
@@ -272,7 +274,8 @@ impl Default for Servo {
 
 impl Servo {
     /// Create the Servo engine, returning an error if the software
-    /// rendering context cannot be created.
+    /// rendering context cannot be created. Panics if the process already
+    /// created a `Servo`.
     pub fn try_new() -> Result<Self, String> {
         let fallback_context = SoftwareRenderingContext::new(PhysicalSize::new(1, 1))
             .map_err(|e| format!("failed to create SoftwareRenderingContext: {e:?}"))?;

@@ -17,19 +17,24 @@ use crate::{engines, PageType, ViewId};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     CloseView(ViewId),
+    /// Creates a view. [`WebView::on_create_view`] gets its id.
     CreateView(PageType),
+    /// Servo and CEF only, the others keep no history
     GoBackward(ViewId),
+    /// Servo and CEF only, the others keep no history
     GoForward(ViewId),
     GoToUrl(ViewId, Url),
+    /// Loads the page of a view again
     Refresh(ViewId),
     SendKeyboardEvent(ViewId, keyboard::Event),
     SendMouseEvent(ViewId, mouse::Event, Point),
-    /// Call this periodically to update a view
+    /// Lets the engine work and draws a view if it changed
     Update(ViewId),
-    /// Call this periodically to update a view(s)
+    /// Lets the engine work and draws all views that changed. `subscription()` sends it.
     UpdateAll,
+    /// Resizes all views. The widget sends it.
     Resize(Size<u32>),
-    /// Copy the current text selection to clipboard
+    /// Hands the selected text to [`WebView::on_copy`]
     CopySelection(ViewId),
     /// Internal: carries the result of a URL fetch for engines without native URL support.
     /// On success returns `(html, css_cache)`. The String is the URL after redirects, or the
@@ -52,10 +57,9 @@ pub enum Action {
 
 /// The Advanced WebView widget that creates and shows webview(s).
 ///
-/// **Important:** You must drive the webview with a periodic
-/// [`Action::Update`] / [`Action::UpdateAll`] subscription (e.g. via
-/// `iced::time::every`). Without it the webview will never render and the
-/// screen stays blank.
+/// **Important:** Use `subscription()` with litehtml and Blitz. With Servo and CEF, send
+/// [`Action::UpdateAll`] from a timer. Without updates, Servo and CEF show nothing, and litehtml
+/// and Blitz don't redraw after a resize.
 ///
 /// ```rust,ignore
 /// fn subscription(&self) -> iced::Subscription<Message> {
@@ -63,6 +67,9 @@ pub enum Action {
 ///         .map(|_| Message::WebView(Action::UpdateAll))
 /// }
 /// ```
+///
+/// All views have the same size. To show views of different sizes next to each other, use a
+/// `WebView` for each size. Servo and CEF allow only one per process.
 pub struct WebView<Engine, Message>
 where
     Engine: engines::Engine,
@@ -119,10 +126,11 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         Self::default()
     }
 
-    /// Override the display scale factor for HiDPI rendering.
-    /// The engine renders at `logical_size * scale_factor` pixels. The library
-    /// auto-detects the window scale factor, so calling this is only needed to
-    /// force a specific value.
+    /// Set the display scale factor for HiDPI rendering.
+    /// The engine renders at `logical_size * scale_factor` pixels.
+    ///
+    /// The widget detects the scale of the window and overwrites this value with it once it's
+    /// drawn.
     pub fn set_scale_factor(&mut self, scale: f32) {
         if (self.scale_factor - scale).abs() <= f32::EPSILON {
             return;
@@ -169,7 +177,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         self
     }
 
-    /// Subscribe to url change events
+    /// Subscribe to changes of the URL of any view.
+    ///
+    /// It's `about:blank` for [`PageType::Html`], and for a URL until its first page has arrived.
     pub fn on_url_change(
         mut self,
         on_url_change: impl Fn(ViewId, String) -> Message + 'static,
@@ -187,7 +197,11 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         self
     }
 
-    /// Subscribe to copy events (text selection copied via Ctrl+C / Cmd+C)
+    /// Called with the selected text on Ctrl+C / Cmd+C in a focused view, and on
+    /// [`Action::CopySelection`]. The app puts it on the clipboard.
+    ///
+    /// Works with litehtml and Blitz. In Blitz it covers the text of the page, not of text fields.
+    /// Servo and CEF use the system clipboard on their own and don't call this.
     pub fn on_copy(mut self, on_copy: impl Fn(String) -> Message + 'static) -> Self {
         self.on_copy = Some(Box::new(on_copy));
         self
@@ -195,11 +209,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
     /// Provide a mapper from [`Action`] to `Message` so the webview can spawn
     /// async tasks that route back through the iced update loop. **Required**
-    /// for litehtml and blitz engines — without it, URL navigation and image
-    /// loading will not work.
+    /// for litehtml and Blitz: without it, they load no URLs, and litehtml no
+    /// remote images.
     ///
-    /// A clicked link arrives here as [`Action::GoToUrl`]. Pass it to `update`
-    /// to follow it.
+    /// With both, a clicked http(s) link arrives here as [`Action::GoToUrl`]. Pass it to `update`
+    /// to follow it. Links with other schemes, such as `mailto:`, do nothing. Servo and CEF follow
+    /// links on their own.
     pub fn on_action(mut self, mapper: impl Fn(Action) -> Message + Send + Sync + 'static) -> Self {
         self.action_mapper = Some(Arc::new(mapper));
         self
@@ -437,6 +452,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     }
 
     /// Like a normal `view()` method in iced, but takes an id of the desired view
+    ///
+    /// A click inside gives the view the keyboard focus, a click outside takes it away. Focus set
+    /// with iced's own operations, such as `iced::widget::operation::focus`, doesn't reach the
+    /// view: it keeps the focus while a text input gets it too, and keys go to both.
+    ///
+    /// Pages without a background are shown on white.
     pub fn view<'a, T: 'a>(&'a self, id: usize) -> Element<'a, Action, T> {
         widget::view(
             &self.engine,

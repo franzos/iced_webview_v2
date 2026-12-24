@@ -13,8 +13,7 @@ readme = "README.md"
 name = "iced_webview"
 
 [package.metadata.docs.rs]
-features = ["docs_only"]
-all-features = false
+features = ["litehtml"]
 no-default-features = true
 
 [profile.dev]

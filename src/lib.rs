@@ -1,29 +1,79 @@
-//! A library to embed web views in iced applications.
+//! Web views for iced applications.
 //!
-//! Supports [Blitz](https://github.com/DioxusLabs/blitz) (Rust-native, modern CSS),
-//! [litehtml](https://github.com/franzos/litehtml-rs) (lightweight, CPU-based), and
-//! [Servo](https://servo.org/) (full browser: HTML5, CSS3, JS).
+//! A Cargo feature adds an engine, and a type parameter chooses it:
 //!
-//! Has two separate widgets: Basic, and Advanced.
-//! The basic widget is simple to implement — use abstractions like `CloseCurrent` and `ChangeView`.
-//! The advanced widget gives you direct `ViewId` control for multiple simultaneous views.
+//! - `litehtml`, the default: [litehtml](https://github.com/franzos/litehtml-rs), HTML and CSS for
+//!   mail and documents, drawn on the CPU.
+//! - `blitz`: [Blitz](https://github.com/DioxusLabs/blitz), modern CSS drawn on the GPU, without
+//!   JavaScript.
+//! - `servo`: [Servo](https://servo.org/), a full browser engine in the app's process.
+//! - `cef`: [CEF](https://github.com/tauri-apps/cef-rs), Chromium in processes of its own, on Linux.
+//!
+//! [`basic::WebView`] shows one view at a time and refers to views by index. [`advanced::WebView`]
+//! refers to them by [`ViewId`] and can show several at once.
 //!
 //! # Basic usage
 //!
 //! ```rust,ignore
 //! enum Message {
-//!    WebView(iced_webview::Action),
-//!    Update,
+//!     WebView(iced_webview::Action),
 //! }
 //!
 //! struct State {
-//!    webview: iced_webview::WebView<iced_webview::Blitz, Message>,
+//!     webview: iced_webview::WebView<iced_webview::Litehtml, Message>,
+//! }
+//!
+//! fn update(state: &mut State, message: Message) -> Task<Message> {
+//!     match message {
+//!         Message::WebView(action) => state.webview.update(action),
+//!     }
+//! }
+//!
+//! fn view(state: &State) -> Element<'_, Message> {
+//!     state.webview.view().map(Message::WebView).boxed()
+//! }
+//!
+//! fn subscription(state: &State) -> Subscription<Message> {
+//!     state.webview.subscription().map(Message::WebView)
 //! }
 //! ```
 //!
-//! Then call the usual `view/update` methods — see
-//! [examples](https://github.com/franzos/iced_webview_v2/tree/main/examples) for full working code.
+//! [`Action::CreateView`] creates a view, [`Action::ChangeView`] shows it. The
+//! [examples](https://github.com/franzos/iced_webview_v2/tree/next/examples) are complete apps.
 //!
+//! # Updates
+//!
+//! Pages load, scroll and animate while the webview gets [`Action::Update`]. `subscription()` sends
+//! it while there's something to do. It exists for litehtml and Blitz, and for Servo in
+//! [`basic::WebView`]. Elsewhere, send [`Action::Update`] or [`advanced::Action::UpdateAll`] from a
+//! timer, for example every 16 ms.
+//!
+//! Without updates, [`basic::WebView`] still shows [`PageType::Html`] with litehtml and Blitz, but:
+//!
+//! - litehtml loads no remote images.
+//! - Blitz doesn't redraw when it's scrolled or a resource arrives. A page with a linked stylesheet
+//!   stays white, and a CSS fade-in stops half way.
+//!
+//! # Untrusted HTML
+//!
+//! For apps that show mail or pages of others:
+//!
+//! - Turn remote content off with [`WebView::set_remote_content`] until the user asks for it. An
+//!   image in a mail tells its sender when and from where the mail was opened. CEF doesn't support
+//!   it.
+//! - Limit the size of [`PageType::Html`], for example to 1 or 2 MB. The library only limits pages
+//!   it fetches. Layout runs on the app's thread, and a page made to be slow can block it for
+//!   seconds even below that.
+//! - Pages can make the app request any http(s) address, `localhost` and private networks included
+//!   (SSRF), and redirects are followed. Turning remote content off stops this for everything but
+//!   the page itself and the links a user follows.
+//! - With litehtml and Blitz, a clicked link arrives in [`WebView::on_action`] as
+//!   [`Action::GoToUrl`], before anything is requested. Check or refuse it there. Servo and CEF
+//!   follow links on their own, and [`WebView::on_url_change`] reports them afterwards.
+//! - Servo and CEF run scripts. Servo has no sandbox.
+//!
+//! litehtml and Blitz refuse pages over 2 MB, stylesheets over 1 MB and images over 10 MB, and give
+//! up after 30 seconds.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iced::widget::image;

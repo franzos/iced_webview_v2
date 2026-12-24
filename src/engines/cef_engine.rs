@@ -267,7 +267,12 @@ impl CefView {
 ///
 /// CEF handles its own networking, scrolling, and JavaScript execution.
 /// Rendering is off-screen (windowless), producing BGRA pixel buffers that
-/// are uploaded to a persistent GPU texture via iced's shader widget.
+/// are uploaded to a texture. It needs iced's `wgpu` renderer.
+///
+/// Only Linux is supported. `set_remote_content` returns `false` and has no
+/// effect. Chromium copies and pastes through the system clipboard on its own,
+/// so `on_copy` isn't called. Links with `target=_blank` and `window.open()` do
+/// nothing.
 ///
 /// ## Sandbox
 ///
@@ -275,7 +280,7 @@ impl CefView {
 /// Where they are restricted, as on recent Ubuntu, Chromium ends the process
 /// instead of returning an error. [`Cef::try_new_without_sandbox`] starts
 /// without the sandbox, and a page that exploits a bug in Chromium then has
-/// the rights of the app. On other systems the sandbox is off.
+/// the rights of the app.
 ///
 /// ## Lifecycle
 ///
@@ -286,10 +291,13 @@ impl CefView {
 ///
 /// ## Subprocess requirement
 ///
-/// CEF uses multi-process mode — helper sub-processes (renderer, GPU,
+/// CEF uses multi-process mode: helper sub-processes (renderer, GPU,
 /// utility) are spawned from the same binary. Call [`cef_subprocess_check`]
-/// at the very top of `main()` — if it returns `true`, the process is a
+/// at the very top of `main()`. If it returns `true`, the process is a
 /// CEF subprocess and should exit immediately.
+///
+/// The app needs `libcef.so` on the loader's search path, and the other files
+/// of CEF in the directory it was built with, or in `CEF_PATH`.
 ///
 /// On non-FHS systems (Guix, Nix), run inside an FHS-emulated container
 /// so subprocesses can discover `.pak` resources, `icudtl.dat`, and shared

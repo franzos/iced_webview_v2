@@ -1,6 +1,6 @@
 # Security Policy
 
-`iced_webview` embeds web-rendering engines (litehtml, Servo, CEF) into iced
+`iced_webview` embeds web-rendering engines (litehtml, Blitz, Servo, CEF) into iced
 applications, so it can end up parsing untrusted HTML and network content. I take
 reports about it seriously, and thanks for taking the time to look.
 
@@ -27,7 +27,7 @@ Please report privately, not through a public issue or pull request.
 Useful things to include, as far as you have them:
 
 - what the issue is and the impact you think it has
-- the affected version, commit, or engine backend (litehtml, Servo, CEF)
+- the affected version, commit, or engine backend (litehtml, Blitz, Servo, CEF)
 - steps to reproduce, or a proof of concept
 - any logs or config (with secrets redacted) that help me confirm it
 
@@ -41,6 +41,6 @@ ship a fix before disclosing publicly.
 ## Scope
 
 The `iced_webview` code in this repository is in scope. The embedded rendering
-engines (litehtml, Servo, CEF) and other third-party dependencies are better
+engines (litehtml, Blitz, Servo, CEF) and other third-party dependencies are better
 reported upstream, though I do want to hear about it if such an issue is
 exploitable through how `iced_webview` uses it.

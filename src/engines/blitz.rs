@@ -115,8 +115,35 @@ impl Drop for BlitzView {
 /// HTML rendering engine backed by Blitz (Stylo + Taffy + Vello).
 ///
 /// Supports modern CSS (flexbox, grid, Firefox CSS engine via Stylo),
-/// but no JavaScript. Builds a `vello::Scene` per frame which the shader
-/// widget rasterizes directly using iced's wgpu device — no CPU readback.
+/// but no floats and no JavaScript. Builds a `vello::Scene` per frame, which the shader
+/// widget draws on iced's wgpu device. It needs iced's `wgpu` renderer.
+///
+/// Images, stylesheets and fonts load over http(s) and from `data:` URLs, up to 512 requests and
+/// 64 MB per page. While remote content is off, only `data:` URLs load.
+///
+/// ## Input
+///
+/// Keys go to the text field that has the focus, and Tab moves it. They don't scroll the page.
+/// There is no clipboard: pasting and cutting do nothing, and `on_copy` gets the text selected on
+/// the page. Submitting a form follows a link if its method is GET, otherwise it does nothing.
+///
+/// ## Nesting
+///
+/// A page with more than 256 nested elements shows a notice instead. Up to there, 2 MB of stack
+/// are enough if the dependencies are optimized. Without optimization, 8 MB can overflow, so set
+/// this in the app's `Cargo.toml`:
+///
+/// ```toml
+/// [profile.dev.package."*"]
+/// opt-level = "s"
+/// ```
+///
+/// The main thread on Windows has 1 MB of stack, which nested grids can still overflow.
+///
+/// ## Color scheme
+///
+/// `prefers-color-scheme` follows the environment variable `ICED_WEBVIEW_COLOR_SCHEME` (`dark` or
+/// `light`), or else a `GTK_THEME` with `dark` in its name. It's read when the engine is created.
 pub struct Blitz {
     views: ViewManager<BlitzView>,
     scale_factor: f32,
