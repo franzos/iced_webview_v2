@@ -20,7 +20,6 @@ no-default-features = true
 [profile.dev]
 incremental = true
 opt-level = "s"
-lto = "thin"
 
 [features]
 default = ["litehtml"]

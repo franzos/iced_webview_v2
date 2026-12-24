@@ -23,7 +23,6 @@
 (use-modules (guix packages)
              (guix search-paths)
              (gnu packages rust)
-             (px packages rust)
              (gnu packages commencement)
              (gnu packages tls)
              (gnu packages base)
@@ -57,8 +56,8 @@
            (package-native-search-paths openssl)))))
 
 (packages->manifest
- (list rust-1.92
-       (list rust-1.92 "cargo")
+ (list rust
+       (list rust "cargo")
        rust-analyzer
        gcc-toolchain
        clang-toolchain-21

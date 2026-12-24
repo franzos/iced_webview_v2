@@ -2,9 +2,9 @@ name: Rust
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "next" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,13 +20,23 @@ jobs:
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
     - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      with:
+        components: rustfmt, clippy
     - name: Install system dependencies
       run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
-    - name: Check (default/litehtml)
-      run: cargo check --verbose
-    - name: Check (litehtml)
-      run: cargo check --no-default-features --features litehtml --verbose
-    - name: Check (servo)
-      run: cargo check --no-default-features --features servo --verbose
+    - name: Format
+      run: cargo fmt --check
+    - name: Clippy (default/litehtml)
+      run: cargo clippy --all-targets -- -D warnings
+    - name: Test (default/litehtml)
+      run: cargo test
+    - name: Clippy (litehtml, blitz)
+      run: cargo clippy --no-default-features --features litehtml,blitz --all-targets -- -D warnings
+    - name: Test (litehtml, blitz)
+      run: cargo test --no-default-features --features litehtml,blitz
+    - name: Check (blitz)
+      run: cargo check --no-default-features --features blitz
+    - name: Check (litehtml, blitz, servo)
+      run: cargo check --no-default-features --features litehtml,blitz,servo
     - name: Check (docs_only)
       run: cargo check --no-default-features --features docs_only --verbose
