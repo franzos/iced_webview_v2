@@ -20,11 +20,13 @@ const MAX_STYLESHEETS: usize = 50;
 /// Max depth for @import chains to prevent infinite loops.
 const MAX_IMPORT_DEPTH: usize = 3;
 
-static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
+        // blitz-net enables reqwest's native-tls, which would otherwise be the default.
+        .tls_backend_rustls()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .expect("failed to build HTTP client")
+        .map_err(|e| format!("failed to build HTTP client: {e:?}"))
 });
 
 /// Fetch a URL and return raw HTML plus a pre-fetched CSS cache.
@@ -35,7 +37,7 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 pub(crate) async fn fetch_html(
     page_url: String,
 ) -> Result<(String, HashMap<String, String>), String> {
-    let client = &*HTTP_CLIENT;
+    let client = HTTP_CLIENT.as_ref()?;
     let base = Url::parse(&page_url).map_err(|e| e.to_string())?;
 
     let response = client
@@ -252,7 +254,7 @@ fn extract_stylesheet_links(html: &str, base: &Url) -> Vec<Url> {
 
 /// Fetch an image URL and return the raw bytes.
 pub(crate) async fn fetch_image(url: String) -> Result<Vec<u8>, String> {
-    let client = &*HTTP_CLIENT;
+    let client = HTTP_CLIENT.as_ref()?;
     let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
 
     if let Some(len) = response.content_length() {

@@ -48,8 +48,8 @@ docs_only = []
 # Pinned to iced `master` (wgpu 29) to align with blitz beta-2 - enables
 # direct GPU rendering via iced::widget::shader without a CPU readback.
 iced = { git = "https://github.com/iced-rs/iced", rev = "f8127c84dddf", features = ["advanced", "image", "tokio", "wgpu"] }
-litehtml = { version = "0.2.5", features = ["pixbuf", "html"], optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+litehtml = { version = "0.2.7", features = ["pixbuf", "html"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 url = "2.5.2"
 log = "0.4"
 
@@ -78,6 +78,10 @@ dpi = { version = "0.1", optional = true }
 
 # CEF engine deps
 cef = { version = "145", default-features = false, optional = true }
+
+[[test]]
+name = "hostile"
+harness = false
 
 [[example]]
 name = "webview"
