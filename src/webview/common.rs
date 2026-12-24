@@ -77,6 +77,26 @@ impl Load {
     }
 }
 
+/// Remote content was turned off. Turning it on again takes a new load to have an effect.
+pub(crate) fn block_remote(loads: &mut Loads) {
+    for load in loads.values_mut() {
+        load.remote = false;
+        load.pending_remote = false;
+    }
+}
+
+/// The URL to tell the app, without the credentials, which can look like a host.
+pub(crate) fn without_credentials(url: String) -> String {
+    match Url::parse(&url) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.into()
+        }
+        _ => url,
+    }
+}
+
 /// Where a clicked anchor should take the view.
 pub(crate) enum AnchorTarget {
     /// Same-page link: scroll to this fragment.
@@ -344,7 +364,11 @@ where
         let Ok(url) = crate::util::resolve_url(&src, &baseurl, &page_url) else {
             continue;
         };
-        if !matches!(url.scheme(), "http" | "https") || load.fetched >= MAX_IMAGES {
+        let page = Url::parse(&page_url).ok();
+        if !matches!(url.scheme(), "http" | "https")
+            || crate::fetch::has_foreign_credentials(&url, page.as_ref())
+            || load.fetched >= MAX_IMAGES
+        {
             continue;
         }
         load.fetched += 1;

@@ -187,6 +187,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     /// Servo runs scripts. While it's off, they can't load anything, or request another page without
     /// a click or Enter. Turning it on starts a new history for a view with its next page or refresh.
     pub fn set_remote_content(&mut self, enabled: bool) -> bool {
+        if !enabled {
+            common::block_remote(&mut self.loads);
+        }
         self.engine.set_remote_content(enabled)
     }
 
@@ -279,7 +282,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
         let Some(view_id) = self.get_current_view_id() else {
             return;
         };
-        let url = self.engine.get_url(view_id);
+        let url = common::without_credentials(self.engine.get_url(view_id));
         if self.url != url {
             self.url = url;
             if let Some(on_url_change) = &self.on_url_change {
@@ -508,8 +511,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                     redraw_on_ready,
                     epoch,
                 );
-                // Don't call request_render here — the periodic Update tick
-                // picks up staged images via request_render's staged check.
+                // Don't call request_render here: the next `Update` shows staged images.
                 return Task::batch(tasks);
             }
             Action::SetScaleFactor(f) => {

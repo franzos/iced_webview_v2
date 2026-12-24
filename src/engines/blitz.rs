@@ -7,7 +7,7 @@ use iced::keyboard;
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 
-use super::blitz_net::Provider;
+use super::blitz_net::{embeds_images, Provider};
 use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager, FRAME_TIME};
 use crate::ImageInfo;
 
@@ -29,6 +29,7 @@ use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::{Tracer, TreeBuilderOpts};
 use html5ever::ParseOpts;
 use keyboard_types::{Key, Modifiers};
+use url::Url;
 
 /// Styling, layout and painting recurse. Grids need the most stack, 4.5 KB per level.
 const MAX_DEPTH: usize = 256;
@@ -36,13 +37,16 @@ const MAX_DEPTH: usize = 256;
 /// How often `subscription()` looks for finished requests.
 const LOADING_TIME: Duration = Duration::from_millis(100);
 
+/// Layout takes about 4 seconds for this many in an optimized build.
+const MAX_ELEMENTS: usize = 100_000;
+
 const PARSE_TIME: Duration = Duration::from_secs(2);
 
 /// Small enough that one chunk of nested tags doesn't overflow the stack while it is parsed.
 const PARSE_CHUNK: usize = 4 * 1024;
 
-const TOO_DEEP: &str = "<title>Failed to load</title><h1>Failed to load</h1>\
-                        <p>This page is nested too deeply to display.</p>";
+const TOO_COMPLEX: &str = "<title>Failed to load</title><h1>Failed to load</h1>\
+                        <p>This page is too complex to display.</p>";
 
 /// The time on the clock all documents share. Without it, any two clicks on the same spot
 /// would count as a double click.
@@ -287,20 +291,28 @@ fn parse(mutator: &mut DocumentMutator, mut html: &str, time: Duration) {
     parser.finish();
 }
 
-fn is_too_deep(doc: &BaseDocument) -> bool {
-    let mut stack = vec![(doc.root_node(), 0)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > MAX_DEPTH {
-            return true;
+/// The inline SVGs of a page, or `None` if it's nested too deeply or has too many elements.
+fn check_elements(doc: &BaseDocument) -> Option<Vec<NodeId>> {
+    let mut svgs = Vec::new();
+    let mut elements = 0;
+    let mut stack = vec![(doc.root_node(), 0, false)];
+    while let Some((node, depth, in_svg)) = stack.pop() {
+        elements += 1;
+        if depth > MAX_DEPTH || elements > MAX_ELEMENTS {
+            return None;
+        }
+        let name = node
+            .element_data()
+            .map(|element| element.name.local.as_ref());
+        let is_svg = name == Some("svg");
+        if is_svg && !in_svg {
+            svgs.push(node.id);
         }
         let children = node.children.iter().filter_map(|id| doc.get_node(*id));
-        stack.extend(
-            children
-                .filter(|child| child.is_element())
-                .map(|child| (child, depth + 1)),
-        );
+        let children = children.filter(|child| child.is_element());
+        stack.extend(children.map(|child| (child, depth + 1, in_svg || is_svg)));
     }
-    false
+    Some(svgs)
 }
 
 /// Parse the HTML of a view into a document.
@@ -329,16 +341,26 @@ fn create_document(view: &BlitzView, color_scheme: ColorScheme) -> BaseDocument 
 /// Show a page, and end the requests of the one before.
 fn load_html(view: &mut BlitzView, html: String, remote: bool, color_scheme: ColorScheme) {
     view.net.block_remote();
-    view.net = Arc::new(Provider::new(remote));
+    let mut net = Provider::new(remote);
+    net.page = Url::parse(&view.url).ok();
+    view.net = Arc::new(net);
     view.fragment = None;
     view.html = html;
-    let doc = create_document(view, color_scheme);
-    if is_too_deep(&doc) {
+    let mut doc = create_document(view, color_scheme);
+    let Some(svgs) = check_elements(&doc) else {
         let html = std::mem::take(&mut view.html);
-        load_html(view, TOO_DEEP.to_string(), remote, color_scheme);
+        load_html(view, TOO_COMPLEX.to_string(), remote, color_scheme);
         view.html = html;
         return;
+    };
+    let styles = view.net.lock_styles();
+    for id in svgs {
+        let source = doc.get_node(id).map(|svg| svg.svg_source());
+        if source.is_some_and(|svg| embeds_images(&svg)) {
+            doc.mutate().remove_and_drop_all_children(id);
+        }
     }
+    drop(styles);
     view.title = document_title(&doc);
     view.document = Some(doc);
     view.needs_render = true;
@@ -668,7 +690,10 @@ impl Engine for Blitz {
     fn set_remote_content(&mut self, enabled: bool) -> bool {
         self.remote_content = enabled;
         if !enabled {
-            self.views.values().for_each(|view| view.net.block_remote());
+            for view in self.views.values_mut() {
+                view.net.block_remote();
+                view.pending_remote = false;
+            }
         }
         true
     }

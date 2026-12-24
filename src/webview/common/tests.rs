@@ -128,7 +128,6 @@ impl Engine for Fake {
         true
     }
     fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
-        let remote_off = self.remote_off;
         let views = self.views.iter_mut();
         views
             .flat_map(|(&id, view)| {
@@ -137,7 +136,6 @@ impl Engine for Fake {
                     .into_iter()
                     .map(move |src| (id, src, String::new(), false))
             })
-            .filter(|_| !remote_off)
             .collect()
     }
     fn set_remote_content(&mut self, enabled: bool) -> bool {
@@ -785,6 +783,23 @@ fn remote_content_off_stops_images_at_once<W: Webview>() {
     webview.set_remote(false);
     assert_eq!(webview.find_images(id, 1), 0);
     assert_eq!(webview.find_images(background, 1), 0);
+    // Neither page started loading since.
+    webview.view(id).wanted.push("found while off".into());
+    webview.set_remote(true);
+    assert_eq!(webview.find_images(id, 1), 0);
+    assert_eq!(webview.find_images(background, 1), 0);
+}
+
+#[test]
+fn reported_url_has_no_credentials() {
+    let reported = |url: &str| without_credentials(url.to_string());
+    assert_eq!(
+        reported("https://bank.example@evil.example/a@b"),
+        "https://evil.example/a@b"
+    );
+    for url in ["https://a.example/x@y", "about:blank", "http://["] {
+        assert_eq!(reported(url), url);
+    }
 }
 
 fn remote_content_on_needs_a_new_load<W: Webview>() {

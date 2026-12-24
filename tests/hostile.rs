@@ -207,6 +207,89 @@ const CASES: &[Case] = &[
             }
         },
     },
+    // PNGs of 12000x12000 pixels, 110 KB each.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz large images",
+        fixed: true,
+        run: || {
+            const SIDE: u32 = 12_000;
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            let mut chunk = |name: &[u8], data: &[u8]| {
+                let content = [name, data].concat();
+                png.extend((data.len() as u32).to_be_bytes());
+                png.extend(&content);
+                png.extend(crc32(&content).to_be_bytes());
+            };
+            let side = SIDE.to_be_bytes();
+            chunk(b"IHDR", &[&side[..], &side, &[1, 0, 0, 0, 0]].concat());
+            chunk(b"IDAT", &compressed_zeros(SIDE * (1 + SIDE / 8)));
+            chunk(b"IEND", b"");
+            let image = |i| format!("<img width=9 src='{}#{i}'>", data_url("image/png", &png));
+            settles(&((0..4).map(image).collect::<String>() + "<p>x"));
+            assert_peak(300);
+        },
+    },
+    // 60 tables of 20 MB in the same 130 KB.
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz large font",
+        fixed: true,
+        run: || {
+            const TABLES: u16 = 60;
+            const SIZE: u32 = 20 << 20;
+            let zeros = compressed_zeros(SIZE);
+            let start = 44 + 20 * u32::from(TABLES);
+            let mut font = b"wOFF\0\x01\0\0".to_vec();
+            font.extend((start + zeros.len() as u32).to_be_bytes());
+            font.extend(TABLES.to_be_bytes());
+            font.resize(44, 0);
+            for table in 0..TABLES {
+                font.extend([b'T', b'a', (table >> 8) as u8, table as u8]);
+                for number in [start, zeros.len() as u32, SIZE, 0] {
+                    font.extend(number.to_be_bytes());
+                }
+            }
+            font.extend(zeros);
+            settles(&format!(
+                "<style>@font-face{{font-family:f;src:url({})}}</style>\
+                 <p style='font-family:f'>x",
+                data_url("font/woff", &font)
+            ));
+            assert_peak(300);
+        },
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz nested svg",
+        fixed: true,
+        run: || {
+            let (open, close) = ("<g opacity='.9'>".repeat(400), "</g>".repeat(400));
+            let mut svg = "<svg xmlns='http://www.w3.org/2000/svg'/>".to_string();
+            for _ in 0..6 {
+                svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{open}\
+                     <image width='9' height='9' href='{}'/>{close}</svg>",
+                    data_url("image/svg+xml", svg.as_bytes())
+                );
+            }
+            let url = data_url("image/svg+xml", svg.as_bytes());
+            settles(&format!("<img src='{url}'><p>x"));
+            // Without the groups, which would be too deep for a page.
+            let inline = svg.replacen(&open, "", 1).replacen(&close, "", 1);
+            settles(&format!("{inline}<p>x"));
+        },
+    },
+    #[cfg(feature = "blitz")]
+    Case {
+        name: "blitz many elements",
+        fixed: true,
+        run: || {
+            assert_too_deep(&"<p>x".repeat(600_000));
+            let bold: String = (0..240).map(|i| format!("<b title={i}>")).collect();
+            assert_too_deep(&format!("<p>{bold}x{}", "<p>x</p>".repeat(100_000)));
+        },
+    },
     // In everything whose layout recurses in its own way.
     #[cfg(feature = "blitz")]
     Case {
@@ -406,6 +489,70 @@ fn assert_unread(html: fn(&str) -> String) {
     let mut left = String::new();
     reader.read_to_string(&mut left).unwrap();
     assert_eq!(left, "content", "the page read a local file");
+}
+
+#[cfg(feature = "blitz")]
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    let mut url = format!("data:{mime},");
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    url
+}
+
+/// `len` zeros in zlib format, 13 bits for every 258 of them.
+#[cfg(feature = "blitz")]
+fn compressed_zeros(len: u32) -> Vec<u8> {
+    let (mut bytes, mut current, mut used) = (vec![0x78, 0x01], 0u8, 0);
+    let mut push = |bits: &str| {
+        for bit in bits.bytes() {
+            current |= (bit - b'0') << used;
+            used += 1;
+            if used == 8 {
+                bytes.push(current);
+                (current, used) = (0, 0);
+            }
+        }
+    };
+    // The last block, with the fixed codes, starts with one zero.
+    push("11000110000");
+    for _ in 0..(len - 1) / 258 {
+        push("1100010100000");
+    }
+    for _ in 0..(len - 1) % 258 {
+        push("00110000");
+    }
+    // The end, filled up to a byte.
+    push("00000000000000");
+    bytes.extend(((len % 65521) << 16 | 1).to_be_bytes());
+    bytes
+}
+
+#[cfg(feature = "blitz")]
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
+/// Updates a page until its requests have ended.
+#[cfg(feature = "blitz")]
+fn settles(html: &str) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let (mut engine, id) = render::<iced_webview::Blitz>(html, 1.0);
+    while runtime.metrics().num_alive_tasks() > 0 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    engine.update();
+    engine.render();
+    assert_eq!(engine.get_title(id), "");
 }
 
 /// Blitz has no content height, so this looks for the text that every case ends with.

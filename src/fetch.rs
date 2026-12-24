@@ -120,6 +120,13 @@ pub(crate) async fn fetch(
     })
 }
 
+/// Whether a page would send credentials to another origin, such as a router with a known
+/// password.
+pub(crate) fn has_foreign_credentials(url: &Url, page: Option<&Url>) -> bool {
+    let has_credentials = !url.username().is_empty() || url.password().is_some();
+    has_credentials && page.is_none_or(|page| page.origin() != url.origin())
+}
+
 /// Fetch a page. Returns its URL after redirects, or the requested one on error, with the
 /// HTML and a cache of its stylesheets by URL for the engine's `import_css` callback. The
 /// cache stays empty unless `css` is set.
@@ -159,13 +166,17 @@ async fn load_page(
         return Ok((body.url, html, HashMap::new()));
     }
     let links = extract_stylesheet_links(&html, &base_url(&html, &body.url));
-    let css_cache = fetch_stylesheets(links, deadline).await;
+    let css_cache = fetch_stylesheets(links, &body.url, deadline).await;
     Ok((body.url, html, css_cache))
 }
 
 /// Fetch stylesheets and the ones they import. Keys are the requested URLs, which is what
 /// `import_css` looks up.
-async fn fetch_stylesheets(links: Vec<Url>, deadline: Instant) -> HashMap<String, String> {
+async fn fetch_stylesheets(
+    links: Vec<Url>,
+    page: &Url,
+    deadline: Instant,
+) -> HashMap<String, String> {
     let mut cache = HashMap::new();
     let mut attempted = HashSet::new();
     let mut waiting: VecDeque<(Url, usize)> = links.into_iter().map(|url| (url, 0)).collect();
@@ -176,7 +187,10 @@ async fn fetch_stylesheets(links: Vec<Url>, deadline: Instant) -> HashMap<String
             let Some((url, depth)) = waiting.pop_front() else {
                 break;
             };
-            if attempted.len() < MAX_STYLESHEETS && attempted.insert(url.clone()) {
+            if attempted.len() < MAX_STYLESHEETS
+                && !has_foreign_credentials(&url, Some(page))
+                && attempted.insert(url.clone())
+            {
                 running.push(async move { (fetch_css(&url, deadline).await, url, depth) });
             }
         }
@@ -727,6 +741,18 @@ pub(crate) mod tests {
         assert_eq!(get(&url, 1000, soon()).ok().unwrap().url, url);
         url.set_path("away");
         assert_eq!(get(&url, 1000, soon()).ok().unwrap().url, other);
+    }
+
+    #[test]
+    fn credentials_for_another_origin() {
+        let url = |url| Url::parse(url).unwrap();
+        let page = url("https://me:pw@a.example/x");
+        let foreign = |other| has_foreign_credentials(&url(other), Some(&page));
+        assert!(!foreign("https://me:pw@a.example/y"));
+        assert!(!foreign("http://192.168.1.1/"));
+        assert!(foreign("http://admin:admin@192.168.1.1/"));
+        assert!(foreign("http://admin@192.168.1.1/"));
+        assert!(has_foreign_credentials(&page, None));
     }
 
     #[test]

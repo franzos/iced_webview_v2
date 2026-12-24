@@ -143,7 +143,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 
 - `set_remote_content(false)` keeps a page from loading images, stylesheets, fonts and frames, so a mail can't report that it was opened. It returns whether the engine enforces it: litehtml, Blitz and Servo do, CEF doesn't. The page itself and links the user follows still load.
 - Pages can make the app request any http(s) address, including `localhost` and private networks (SSRF).
-- `PageType::Html` has no size limit. Set your own, for example 1 or 2 MB.
+- `PageType::Html` has no size limit. Set your own, for example 1 or 2 MB. With litehtml, a page made of many elements and many CSS selectors can still block the app for a minute at that size.
 - litehtml and Blitz limit what they load and draw. Servo and CEF don't:
 
 | | litehtml | Blitz |
@@ -153,7 +153,8 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 | Image or other resource | 10 MB | 10 MB |
 | Together, per page | 128 images, 64 MB | 512 requests, 64 MB |
 | Time | 30 s for a page with its stylesheets, 30 s per image | 30 s for a page, 30 s per request |
-| Drawing | cut at 32,768 px, or at 256 MiB of pixels | 256 levels of nesting |
+| Unpacked images and fonts, per page | 512 MB of images | 512 MB |
+| Page | cut at 32,768 px, or at 256 MiB of pixels | 256 levels of nesting, 100,000 elements |
 
 ### Rendering
 
@@ -217,6 +218,7 @@ cargo run --example webview --no-default-features --features blitz
 - **Clipboard** - pasting and cutting do nothing. `on_copy` gets the text selected on the page, not in text fields.
 - **Keyboard** - typing and Tab work, but keys don't scroll the page.
 - **Forms** - a form with `method=get` is followed like a link. Others do nothing.
+- **SVG** - an SVG with images in `data:` URLs isn't shown, nor is a compressed one.
 - **Stack** - pages nested deeper than 256 levels show a notice. An app that builds its dependencies without optimization can overflow 8 MB of stack below that, so add this to its `Cargo.toml`:
   ```toml
   [profile.dev.package."*"]

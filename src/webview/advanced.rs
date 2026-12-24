@@ -158,6 +158,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     /// Servo runs scripts. While it's off, they can't load anything, or request another page without
     /// a click or Enter. Turning it on starts a new history for a view with its next page or refresh.
     pub fn set_remote_content(&mut self, enabled: bool) -> bool {
+        if !enabled {
+            common::block_remote(&mut self.loads);
+        }
         self.engine.set_remote_content(enabled)
     }
 
@@ -252,7 +255,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     /// Store the URL and title of every view, and tell the app which ones changed.
     fn report_changes(&mut self, tasks: &mut Vec<Task<Message>>) {
         for (&id, url) in &mut self.urls {
-            let engine_url = self.engine.get_url(id);
+            let engine_url = common::without_credentials(self.engine.get_url(id));
             if *url != engine_url {
                 *url = engine_url;
                 if let Some(on_url_change) = &self.on_url_change {

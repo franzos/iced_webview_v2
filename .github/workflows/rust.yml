@@ -19,6 +19,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      with:
+        persist-credentials: false
     - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
       with:
         components: rustfmt, clippy
@@ -36,7 +38,11 @@ jobs:
       run: cargo test --no-default-features --features litehtml,blitz
     - name: Check (blitz)
       run: cargo check --no-default-features --features blitz
+    - name: Check (servo)
+      run: cargo check --no-default-features --features servo
     - name: Check (litehtml, blitz, servo)
-      run: cargo check --no-default-features --features litehtml,blitz,servo
+      run: cargo check --no-default-features --features litehtml,blitz,servo --all-targets
+    - name: Check (patches match their script)
+      run: patches/update.sh && git diff --exit-code patches
     - name: Check (docs_only)
       run: cargo check --no-default-features --features docs_only --verbose

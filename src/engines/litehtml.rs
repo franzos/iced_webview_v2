@@ -250,7 +250,7 @@ struct LitehtmlView {
     /// Accumulated between render cycles so multiple images cause only
     /// one document rebuild instead of one per image.
     staged_images: Vec<(String, Vec<u8>, bool)>,
-    /// Selection highlight rects in logical coords, scroll-adjusted.
+    /// Selection highlight rects in logical coords of the document.
     /// Drawn as iced quads by the widget so the base image Handle stays stable.
     selection_rects: Vec<[f32; 4]>,
     scroll_y: f32,

@@ -147,7 +147,7 @@ pub trait Engine {
     }
 
     /// Selection highlight rectangles for overlay rendering.
-    /// Returns `[x, y, width, height]` in logical coordinates, scroll-adjusted.
+    /// Returns `[x, y, width, height]` in logical coordinates of the document.
     fn get_selection_rects(&self, _id: ViewId) -> &[[f32; 4]] {
         &[]
     }

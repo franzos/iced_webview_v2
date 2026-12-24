@@ -8,13 +8,15 @@ use reqwest::header::ACCEPT;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
-use crate::fetch::{fetch, LOAD_TIME, MAX_CSS_SIZE, MAX_IMAGE_SIZE};
+use crate::fetch::{fetch, has_foreign_credentials, LOAD_TIME, MAX_CSS_SIZE, MAX_IMAGE_SIZE};
 
 /// Max number of requests to run at the same time, for stylesheets and for the rest.
 const MAX_PARALLEL: usize = 8;
 /// Max size of all resources of a document together.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Max size of all images and fonts of a document once they are unpacked.
+const MAX_UNPACKED: usize = 512 * 1024 * 1024;
 /// Max number of requests of a document, `data:` URLs not included.
 const MAX_REQUESTS: usize = 512;
 
@@ -29,6 +31,8 @@ pub(super) struct Provider {
     css_slots: Arc<Semaphore>,
     /// Bytes left.
     budget: Arc<AtomicUsize>,
+    /// Bytes left for unpacked images and fonts.
+    unpacked: Arc<AtomicUsize>,
     /// Requests left.
     requests: Arc<AtomicUsize>,
     /// The style data of the document has a lock that panics instead of waiting. Held for
@@ -36,7 +40,11 @@ pub(super) struct Provider {
     styles: Arc<RwLock<()>>,
     /// Every running request holds a clone.
     busy: Arc<()>,
-    /// Time for a request. A stylesheet's includes waiting for a slot.
+    started: Instant,
+    /// The URL of the document.
+    pub(super) page: Option<Url>,
+    /// Time for a request. A stylesheet's includes waiting for a slot. All requests together
+    /// get four times as much.
     pub(super) load_time: Duration,
 }
 
@@ -47,7 +55,10 @@ impl Provider {
             slots: Arc::new(Semaphore::new(MAX_PARALLEL)),
             css_slots: Arc::new(Semaphore::new(MAX_PARALLEL)),
             budget: Arc::new(AtomicUsize::new(MAX_BYTES)),
+            unpacked: Arc::new(AtomicUsize::new(MAX_UNPACKED)),
             requests: Arc::new(AtomicUsize::new(MAX_REQUESTS)),
+            started: Instant::now(),
+            page: None,
             styles: Arc::default(),
             busy: Arc::new(()),
             load_time: LOAD_TIME,
@@ -88,6 +99,9 @@ impl Provider {
             scheme => return Err(format!("unsupported scheme: {scheme}")),
         }
         self.check_remote()?;
+        if has_foreign_credentials(url, self.page.as_ref()) {
+            return Err("credentials for another origin".to_string());
+        }
         let one_less = |left: usize| left.checked_sub(1);
         self.requests
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_less)
@@ -116,7 +130,7 @@ impl Provider {
             let deadline = if is_css {
                 css_deadline
             } else {
-                Instant::now() + self.load_time
+                (Instant::now() + self.load_time).min(self.started + 4 * self.load_time)
             };
             let body = fetch(url, headers, limit, Some(&self.budget), deadline).await?;
             if !body.status.is_success() {
@@ -124,12 +138,75 @@ impl Provider {
             }
             body.bytes
         };
-        // Blitz unpacks a compressed SVG without a limit.
-        if bytes.starts_with(&[0x1f, 0x8b]) {
-            return Err("compressed with gzip".to_string());
+        if !is_css {
+            self.check_unpacked(&bytes)?;
         }
         Ok(bytes.into())
     }
+
+    /// Refuse what Blitz would unpack without a limit.
+    fn check_unpacked(&self, bytes: &[u8]) -> Result<(), String> {
+        // An SVG.
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            return Err("compressed with gzip".to_string());
+        }
+        let size = unpacked_size(bytes);
+        self.unpacked
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(size)
+            })
+            .map_err(|_| "too large when unpacked".to_string())?;
+        let svg = std::str::from_utf8(bytes).ok().filter(|_| size == 0);
+        if svg.is_some_and(embeds_images) {
+            return Err("SVG with embedded images".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// An upper limit for the memory an image or a font takes, 0 for anything else.
+fn unpacked_size(bytes: &[u8]) -> usize {
+    let number = |at| {
+        let bytes = bytes.get(at..at + 4).and_then(|b| b.try_into().ok());
+        bytes.map_or(0, u32::from_be_bytes) as usize
+    };
+    match bytes {
+        // The sum of what its tables claim.
+        [b'w', b'O', b'F', b'F', ..] => {
+            let tables = number(12) >> 16;
+            let sizes = (0..tables).map(|table| number(44 + 20 * table + 12));
+            sizes.fold(0, usize::saturating_add)
+        }
+        // Blitz refuses higher ratios.
+        [b'w', b'O', b'F', b'2', ..] => bytes.len().saturating_mul(100).min(128 << 20),
+        _ => image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|image| image.into_dimensions().ok())
+            .map_or(0, |(width, height)| {
+                (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4)
+            }),
+    }
+}
+
+/// Whether an SVG has images in `data:` URLs. Blitz unpacks them without a limit, and each SVG
+/// in another one adds to the stack.
+pub(super) fn embeds_images(svg: &str) -> bool {
+    // The options of usvg.
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let is_data = |attribute: roxmltree::Attribute| {
+        attribute.name() == "href" && attribute.value().to_ascii_lowercase().contains("data:")
+    };
+    roxmltree::Document::parse_with_options(svg, options).is_ok_and(|doc| {
+        doc.descendants().any(|node| {
+            matches!(node.tag_name().name(), "image" | "feImage") && node.attributes().any(is_data)
+        })
+    })
 }
 
 fn decode(url: &str) -> Result<Vec<u8>, String> {
@@ -344,6 +421,44 @@ pub(super) mod tests {
         let _guard = runtime.enter();
         let error = get(&Provider::new(true), "data:image/svg+xml;base64,H4sI").unwrap_err();
         assert!(error.contains("gzip"), "{error}");
+    }
+
+    #[test]
+    fn unpacked_sizes() {
+        let mut woff = b"wOFF".to_vec();
+        woff.resize(44 + 2 * 20, 0);
+        woff[13] = 2;
+        woff[44 + 12..][..4].copy_from_slice(&[0, 1, 0, 0]);
+        woff[64 + 12..][..4].copy_from_slice(&[0xff; 4]);
+        assert_eq!(unpacked_size(&woff), 0x1_0000 + 0xffff_ffff);
+        assert_eq!(unpacked_size(&woff[..50]), 0);
+        assert_eq!(unpacked_size(b"wOF2 and more"), 1300);
+        assert_eq!(unpacked_size(b"<svg/>"), 0);
+
+        let provider = Provider::new(true);
+        assert!(provider.check_unpacked(&woff).is_err());
+        assert_eq!(provider.unpacked.load(Ordering::Relaxed), MAX_UNPACKED);
+    }
+
+    #[test]
+    fn svg_with_embedded_images() {
+        let svg = |body| {
+            format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:x='http://www.w3.org/1999/xlink'>{body}</svg>")
+        };
+        for body in [
+            "<image href='data:image/png,x'/>",
+            "<g><image x:href=' DATA:image/svg+xml,x'/></g>",
+            "<filter><feImage href='&#100;ata:,x'/></filter>",
+        ] {
+            assert!(embeds_images(&svg(body)), "{body}");
+        }
+        for body in [
+            "<image href='a.png'/>",
+            "<text>data:</text>",
+            "<a href='data:,x'/>",
+        ] {
+            assert!(!embeds_images(&svg(body)), "{body}");
+        }
     }
 
     #[test]
