@@ -25,7 +25,13 @@ jobs:
       with:
         components: rustfmt, clippy
     - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev cmake python3 nasm
+      # bindgen picks the newest libclang, which has to match the headers of the default clang.
+      run: |
+        version=$(clang -dumpversion | cut -d. -f1)
+        sudo apt-get update
+        sudo apt-get install -y libfontconfig1-dev cmake python3 nasm "libclang1-$version"
+        ls "/usr/lib/llvm-$version/lib/"libclang*.so*
+        echo "LIBCLANG_PATH=/usr/lib/llvm-$version/lib" >> "$GITHUB_ENV"
     - name: Format
       run: cargo fmt --check
     - name: Clippy (default/litehtml)
