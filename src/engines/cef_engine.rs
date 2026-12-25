@@ -22,6 +22,8 @@ use cef::*;
 /// each `update()` tick.
 struct SharedState {
     frame_buffer: Option<(Vec<u8>, u32, u32)>,
+    popup: Option<Popup>,
+    popup_changed: bool,
     url: Option<String>,
     title: Option<String>,
     /// The last click or Enter that hasn't led to a new window.
@@ -33,7 +35,80 @@ struct SharedState {
     scale_factor: f32,
 }
 
+/// The open list of a `<select>`, or a picker for dates or colors.
+#[derive(Default)]
+struct Popup {
+    /// In logical pixels of the view.
+    position: (c_int, c_int),
+    image: Option<ImageInfo>,
+}
+
 impl SharedState {
+    fn new(size: Size<u32>, scale_factor: f32) -> Self {
+        Self {
+            frame_buffer: None,
+            popup: None,
+            popup_changed: false,
+            url: None,
+            title: None,
+            clicked: None,
+            link: None,
+            cursor_type: CursorType::POINTER,
+            size,
+            scale_factor,
+        }
+    }
+
+    fn show_popup(&mut self, show: bool) {
+        self.popup = show.then(Popup::default);
+        self.popup_changed = true;
+    }
+
+    fn move_popup(&mut self, position: (c_int, c_int)) {
+        if let Some(popup) = self
+            .popup
+            .as_mut()
+            .filter(|popup| popup.position != position)
+        {
+            popup.position = position;
+            self.popup_changed = true;
+        }
+    }
+
+    /// Keep the pixels, but no more than the view can show.
+    fn paint_popup(&mut self, bgra: &[u8], width: u32, height: u32) {
+        let Some(popup) = &mut self.popup else {
+            return;
+        };
+        if byte_len(width, height) != Some(bgra.len()) {
+            return;
+        }
+        let limit = |length: u32| (f64::from(length) * f64::from(self.scale_factor)).ceil() as u32;
+        let columns = width.min(limit(self.size.width));
+        let rows = height.min(limit(self.size.height));
+        let pixels: Vec<u8> = bgra
+            .chunks_exact(width as usize * 4)
+            .take(rows as usize)
+            .flat_map(|row| &row[..columns as usize * 4])
+            .copied()
+            .collect();
+        popup.image = Some(ImageInfo::new(pixels, PixelFormat::Bgra, columns, rows));
+        self.popup_changed = true;
+    }
+
+    /// The page with the open popup on top.
+    fn compose(&self, page: &ImageInfo) -> ImageInfo {
+        let Some(Popup {
+            position: (x, y),
+            image: Some(image),
+        }) = &self.popup
+        else {
+            return page.clone();
+        };
+        let scaled = |v: c_int| (f64::from(v) * f64::from(self.scale_factor)).floor() as i32;
+        overlay(page, image, scaled(*x), scaled(*y))
+    }
+
     /// The app goes to another page, which must not use the click, nor open its link.
     fn forget_click(&mut self) {
         self.clicked = None;
@@ -125,23 +200,32 @@ wrap_render_handler! {
             width: c_int,
             height: c_int,
         ) {
-            // The list of a `<select>` comes as a picture of its own.
-            if type_ != PaintElementType::VIEW {
-                return;
-            }
-            let w = width as usize;
-            let h = height as usize;
-            let Some(len) = (w.checked_mul(h)).and_then(|n| n.checked_mul(4)) else {
+            let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
                 return;
             };
-            if buffer.is_null() {
+            let Some(len) = byte_len(w, h).filter(|_| !buffer.is_null()) else {
                 return;
-            }
+            };
             // SAFETY: buffer is non-null and CEF guarantees it points to
             // width*height BGRA pixels valid for the duration of this
             // callback; len is overflow-checked above.
-            let pixels = unsafe { std::slice::from_raw_parts(buffer, len) }.to_vec();
-            self.shared.borrow_mut().frame_buffer = Some((pixels, width as u32, height as u32));
+            let pixels = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let mut shared = self.shared.borrow_mut();
+            if type_ == PaintElementType::VIEW {
+                shared.frame_buffer = Some((pixels.to_vec(), w, h));
+            } else {
+                shared.paint_popup(pixels, w, h);
+            }
+        }
+
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: c_int) {
+            self.shared.borrow_mut().show_popup(show == 1);
+        }
+
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            if let Some(rect) = rect {
+                self.shared.borrow_mut().move_popup((rect.x, rect.y));
+            }
         }
     }
 }
@@ -329,6 +413,8 @@ struct CefView {
     url: String,
     title: String,
     cursor: Interaction,
+    page: ImageInfo,
+    /// The page with an open popup on top.
     last_frame: ImageInfo,
     needs_render: bool,
     size: Size<u32>,
@@ -606,6 +692,32 @@ impl Drop for Cef {
     }
 }
 
+/// `None` for an empty image and one that can't exist.
+fn byte_len(width: u32, height: u32) -> Option<usize> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    pixels.checked_mul(4).filter(|&len| len > 0)
+}
+
+/// Draw `top` over `base` with its corner at `x` and `y`, cut at the edges of `base`.
+fn overlay(base: &ImageInfo, top: &ImageInfo, x: i32, y: i32) -> ImageInfo {
+    let (x, y) = (i64::from(x), i64::from(y));
+    let (width, height) = (i64::from(base.width), i64::from(base.height));
+    let (left, right) = (x.max(0), (x + i64::from(top.width)).min(width));
+    let (upper, lower) = (y.max(0), (y + i64::from(top.height)).min(height));
+    if left >= right || upper >= lower {
+        return base.clone();
+    }
+    let mut pixels = base.pixels().data().to_vec();
+    let source = top.pixels();
+    let len = (right - left) as usize * 4;
+    for row in upper..lower {
+        let to = (row * width + left) as usize * 4;
+        let from = ((row - y) * i64::from(top.width) + left - x) as usize * 4;
+        pixels[to..to + len].copy_from_slice(&source.data()[from..from + len]);
+    }
+    ImageInfo::new(pixels, PixelFormat::Rgba, base.width, base.height)
+}
+
 fn cursor_type_to_interaction(cursor: CursorType) -> Interaction {
     match cursor {
         CursorType::IBEAM => Interaction::Text,
@@ -674,9 +786,14 @@ impl Engine for Cef {
         for view in self.views.values_mut() {
             let mut shared = view.shared.borrow_mut();
 
+            let mut changed = std::mem::take(&mut shared.popup_changed);
             if let Some((pixels, w, h)) = shared.frame_buffer.take() {
-                view.last_frame = ImageInfo::new(pixels, PixelFormat::Bgra, w, h);
+                view.page = ImageInfo::new(pixels, PixelFormat::Bgra, w, h);
                 view.needs_render = false;
+                changed = true;
+            }
+            if changed {
+                view.last_frame = shared.compose(&view.page);
             }
             if let Some(url) = shared.url.take() {
                 view.url = url;
@@ -701,16 +818,7 @@ impl Engine for Cef {
         let h = size.height.max(1);
         let size = Size::new(w, h);
 
-        let shared = Rc::new(RefCell::new(SharedState {
-            frame_buffer: None,
-            url: None,
-            title: None,
-            clicked: None,
-            link: None,
-            cursor_type: CursorType::POINTER,
-            size,
-            scale_factor: self.scale_factor,
-        }));
+        let shared = Rc::new(RefCell::new(SharedState::new(size, self.scale_factor)));
 
         let render_handler = OsrRenderHandler::new(Rc::clone(&shared));
         let display_handler = OsrDisplayHandler::new(Rc::clone(&shared));
@@ -752,13 +860,15 @@ impl Engine for Cef {
         )
         .expect("CEF browser creation failed");
 
+        let page = ImageInfo::blank(w, h);
         let view = CefView {
             browser,
             shared,
             url: "about:blank".to_string(),
             title: String::new(),
             cursor: Interaction::Idle,
-            last_frame: ImageInfo::blank(w, h),
+            last_frame: page.clone(),
+            page,
             needs_render: true,
             size,
             cursor_position: Point::ORIGIN,
@@ -1152,16 +1262,7 @@ mod tests {
 
     #[test]
     fn one_link_per_click() {
-        let mut state = SharedState {
-            frame_buffer: None,
-            url: None,
-            title: None,
-            clicked: None,
-            link: None,
-            cursor_type: CursorType::POINTER,
-            size: Size::new(1, 1),
-            scale_factor: 1.0,
-        };
+        let mut state = SharedState::new(Size::new(1, 1), 1.0);
         let mut open = |clicked, url: &str, gesture| {
             if clicked {
                 state.clicked = Some(Instant::now());
@@ -1178,6 +1279,84 @@ mod tests {
         state.clicked = Instant::now().checked_sub(CLICK_TIMEOUT);
         state.new_window(Some(&CefString::from(link)), 1);
         assert_eq!(state.link, None);
+    }
+
+    /// An opaque image of one color, and the red of each pixel of an image.
+    fn plain(red: u8, width: u32, height: u32) -> ImageInfo {
+        let pixels = [red, 0, 0, 255].repeat((width * height) as usize);
+        ImageInfo::new(pixels, PixelFormat::Rgba, width, height)
+    }
+
+    fn reds(image: &ImageInfo) -> Vec<u8> {
+        let pixels = image.pixels();
+        pixels.data().chunks(4).map(|pixel| pixel[0]).collect()
+    }
+
+    #[test]
+    fn overlay_is_cut_at_the_edges() {
+        let page = plain(0, 4, 3);
+        let list = (1..=4).flat_map(|red| [red, 0, 0, 255]).collect();
+        let list = ImageInfo::new(list, PixelFormat::Rgba, 2, 2);
+        for (x, y, expected) in [
+            (1, 1, [0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4, 0]),
+            (-1, 0, [2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]),
+            (3, 0, [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0]),
+            (0, -1, [3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (0, 2, [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0]),
+            (4, 0, [0; 12]),
+            (0, -2, [0; 12]),
+            (i32::MAX, i32::MIN, [0; 12]),
+        ] {
+            assert_eq!(reds(&overlay(&page, &list, x, y)), expected, "{x} {y}");
+        }
+        let covered = overlay(&page, &plain(9, 8, 8), -2, -2);
+        assert_eq!(reds(&covered), [9; 12]);
+        assert_eq!((covered.width, covered.height), (4, 3));
+    }
+
+    #[test]
+    fn popup() {
+        let shown = |state: &SharedState, page: &ImageInfo| {
+            let reds = reds(&state.compose(page));
+            let first = reds.iter().position(|&red| red != 0);
+            (first, reds.iter().filter(|&&red| red != 0).count())
+        };
+        let bgra = |pixels: usize| [0, 0, 5, 255].repeat(pixels);
+        let page = plain(0, 15, 15);
+        let mut state = SharedState::new(Size::new(10, 10), 1.5);
+
+        state.paint_popup(&bgra(9), 3, 3);
+        assert!(!state.popup_changed);
+        state.show_popup(true);
+        state.move_popup((2, 1));
+        assert_eq!(shown(&state, &page), (None, 0));
+        state.paint_popup(&bgra(9), 3, 3);
+        // 1 * 1.5 is rounded down to 1 row of 15 pixels.
+        assert_eq!(shown(&state, &page), (Some(18), 9));
+
+        state.popup_changed = false;
+        state.move_popup((2, 1));
+        state.paint_popup(&bgra(9), 3, 4);
+        state.paint_popup(&[], 0, 4);
+        state.paint_popup(&bgra(1), u32::MAX, u32::MAX);
+        assert!(!state.popup_changed);
+
+        for position in [(c_int::MIN, 0), (0, c_int::MAX), (c_int::MAX, c_int::MIN)] {
+            state.move_popup(position);
+            assert!(std::mem::take(&mut state.popup_changed));
+            assert_eq!(shown(&state, &page), (None, 0));
+        }
+
+        state.move_popup((0, 0));
+        state.paint_popup(&bgra(100 * 50), 100, 50);
+        let image = state.popup.as_ref().unwrap().image.as_ref().unwrap();
+        assert_eq!((image.width, image.height), (15, 15));
+        assert_eq!(shown(&state, &page), (Some(0), 225));
+
+        state.show_popup(false);
+        state.paint_popup(&bgra(9), 3, 3);
+        assert_eq!(shown(&state, &page), (None, 0));
+        assert_eq!(state.compose(&page).generation, page.generation);
     }
 
     fn character(c: &str) -> keyboard::Key {
