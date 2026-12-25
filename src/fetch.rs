@@ -110,13 +110,15 @@ pub(crate) async fn fetch(
         bytes.extend_from_slice(&chunk);
     }
 
-    // reqwest drops the fragment and the credentials when it builds the final URL.
+    // reqwest drops the fragment and the credentials, but keeps the ones a redirect brings.
     let mut final_url = response.url().clone();
     final_url.set_fragment(url.fragment());
-    if final_url.origin() == url.origin() {
-        let _ = final_url.set_username(url.username());
-        let _ = final_url.set_password(url.password());
-    }
+    let (username, password) = match final_url.origin() == url.origin() {
+        true => (url.username(), url.password()),
+        false => ("", None),
+    };
+    let _ = final_url.set_username(username);
+    let _ = final_url.set_password(password);
     Ok(Body {
         url: final_url,
         status: response.status(),
@@ -739,16 +741,20 @@ pub(crate) mod tests {
     fn credentials_stay_on_the_same_origin() {
         let other = serve(|_, _, stream| send(stream, "200 OK", "", "<p>x"));
         let elsewhere = format!("Location: {other}\r\n");
+        let login = elsewhere.replace("http://", "http://admin:admin@");
         let server = serve(move |path, _, stream| match path {
             "/away" => send(stream, "302 Found", &elsewhere, ""),
+            "/login" => send(stream, "302 Found", &login, ""),
             _ => send(stream, "200 OK", "", "<p>x"),
         });
         let mut url = server.join("page").unwrap();
         url.set_username("me").unwrap();
         url.set_password(Some("p%20w")).unwrap();
         assert_eq!(get(&url, 1000, soon()).ok().unwrap().url, url);
-        url.set_path("away");
-        assert_eq!(get(&url, 1000, soon()).ok().unwrap().url, other);
+        for path in ["away", "login"] {
+            url.set_path(path);
+            assert_eq!(get(&url, 1000, soon()).ok().unwrap().url, other);
+        }
     }
 
     #[test]
