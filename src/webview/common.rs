@@ -402,7 +402,10 @@ pub(crate) fn stage_image<E: Engine>(
             engine.load_image_from_bytes(view_id, src, &bytes, redraw_on_ready);
             load.staged_since.get_or_insert_with(Instant::now);
         }
-        Err(e) => log::warn!("iced_webview: failed to fetch image '{src}': {e}"),
+        Err(e) => {
+            let src = without_credentials(src.to_string());
+            log::warn!("iced_webview: failed to fetch image '{src}': {e}");
+        }
     }
 }
 

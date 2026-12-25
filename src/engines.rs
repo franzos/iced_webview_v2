@@ -165,7 +165,7 @@ pub trait Engine {
     }
 
     /// Return image URLs discovered during layout that still need fetching.
-    /// Each entry is `(view_id, raw_src, baseurl, redraw_on_ready)` — the
+    /// Each entry is `(view_id, src, baseurl, redraw_on_ready)` — the
     /// consumer resolves URLs against baseurl and threads `redraw_on_ready`
     /// back through `load_image_from_bytes`.
     fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
@@ -196,7 +196,7 @@ pub trait Engine {
     fn page_requested(&mut self, _id: ViewId) {}
 
     /// Inject fetched image bytes into a view's container, keyed by the
-    /// raw `src` value from the HTML. When `redraw_on_ready` is true, the
+    /// `src` that `take_pending_images` returned. When `redraw_on_ready` is true, the
     /// image doesn't affect layout (CSS background or `<img>` with explicit
     /// dimensions) so `doc.render()` can be skipped — only a redraw is needed.
     fn load_image_from_bytes(

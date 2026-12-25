@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -27,11 +28,13 @@ const MAX_RENDER_HEIGHT_PX: u32 = 32_768;
 /// Cap for the pixel buffer in physical pixels, four bytes each.
 const MAX_FRAME_BYTES: u32 = 256 << 20;
 
+/// Cap for the page URL and `<base href>`. The key of every relative image contains one of them.
+const MAX_BASE_LEN: usize = 2048;
+
 /// Browsers apply the overflow of these two to the window, which the widget scrolls.
 const USER_CSS: &str = "html, body { overflow: visible !important }";
 
-/// Wrapper around `PixbufContainer` that handles CSS import resolution
-/// and image baseurl tracking, mirroring litehtml-rs's `BrowseContainer`.
+/// Wrapper around `PixbufContainer` that resolves the URLs of stylesheets and images.
 struct WebviewContainer {
     inner: PixbufContainer,
     /// The view's size, which the page is laid out against. The pixmap has the content's height.
@@ -41,10 +44,6 @@ struct WebviewContainer {
     has_base: bool,
     caption: String,
     css_cache: RefCell<HashMap<String, String>>,
-    /// Maps raw image src → baseurl passed by litehtml, so image fetches
-    /// can resolve relative URLs against the correct context (stylesheet
-    /// URL, not the page URL).
-    image_baseurls: RefCell<HashMap<String, String>>,
     /// `data:` images that were decoded, or failed to. litehtml asks again for every element.
     data_images: HashSet<String>,
 }
@@ -58,7 +57,6 @@ impl WebviewContainer {
             has_base: false,
             caption: String::new(),
             css_cache: RefCell::new(HashMap::new()),
-            image_baseurls: RefCell::new(HashMap::new()),
             data_images: HashSet::new(),
         }
     }
@@ -77,8 +75,20 @@ impl WebviewContainer {
 
     fn forget_images(&mut self) {
         self.inner.clear_pending_images();
-        self.image_baseurls.borrow_mut().clear();
         self.data_images.clear();
+    }
+
+    /// The name of an image in `inner`: its address, or `src` if that is a `data:` URL or can't be
+    /// resolved.
+    fn image_key<'a>(&self, src: &'a str, baseurl: &str) -> Cow<'a, str> {
+        let scheme = src.trim_start_matches(|c| c <= ' ').get(..5);
+        // An empty `src` would resolve to the stylesheet or page itself.
+        if src.is_empty() || scheme.is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+            return src.into();
+        }
+        let page = Some(self.base_url.as_str()).filter(|url| url.len() <= MAX_BASE_LEN);
+        resolve_url(src, baseurl, page.unwrap_or_default())
+            .map_or(src.into(), |url| String::from(url).into())
     }
 }
 
@@ -115,19 +125,16 @@ impl DocumentContainer for WebviewContainer {
             self.inner.load_image_data(src, &bytes);
             return;
         }
-        // Store the baseurl context so image fetches can resolve correctly
-        if !baseurl.is_empty() {
-            self.image_baseurls
-                .borrow_mut()
-                .insert(src.to_string(), baseurl.to_string());
-        }
-        self.inner.load_image(src, baseurl, redraw_on_ready);
+        let key = self.image_key(src, baseurl);
+        self.inner.load_image(&key, baseurl, redraw_on_ready);
     }
     fn get_image_size(&self, src: &str, baseurl: &str) -> litehtml::Size {
-        self.inner.get_image_size(src, baseurl)
+        let key = self.image_key(src, baseurl);
+        self.inner.get_image_size(&key, baseurl)
     }
     fn draw_image(&mut self, hdc: DrawContext, layer: &BackgroundLayer, url: &str, base_url: &str) {
-        self.inner.draw_image(hdc, layer, url, base_url);
+        let key = self.image_key(url, base_url);
+        self.inner.draw_image(hdc, layer, &key, base_url);
     }
     fn draw_solid_fill(&mut self, hdc: DrawContext, layer: &BackgroundLayer, color: Color) {
         self.inner.draw_solid_fill(hdc, layer, color);
@@ -170,7 +177,7 @@ impl DocumentContainer for WebviewContainer {
         self.inner.set_caption(caption);
     }
     fn set_base_url(&mut self, base_url: &str) {
-        if self.has_base || base_url.is_empty() {
+        if self.has_base || base_url.is_empty() || base_url.len() > MAX_BASE_LEN {
             return;
         }
         self.has_base = true;
@@ -244,8 +251,8 @@ struct LitehtmlView {
     cursor: Interaction,
     last_frame: ImageInfo,
     needs_render: bool,
-    /// Images to fetch, as `(src, base URL, redraw_on_ready)`.
-    pending_images: Vec<(String, String, bool)>,
+    /// Images to fetch, as `(key, redraw_on_ready)`.
+    pending_images: Vec<(String, bool)>,
     /// Fetched image bytes waiting to be flushed into the container.
     /// Accumulated between render cycles so multiple images cause only
     /// one document rebuild instead of one per image.
@@ -271,13 +278,7 @@ impl LitehtmlView {
     /// Take over the images the container has found. It can't tell whether it has any.
     fn collect_images(&mut self) {
         let found = self.container_mut().inner_mut().take_pending_images();
-        for (src, redraw_on_ready) in found {
-            let container = self.container();
-            let baseurls = container.image_baseurls.borrow();
-            let baseurl = baseurls.get(&src).unwrap_or(&container.base_url).clone();
-            drop(baseurls);
-            self.pending_images.push((src, baseurl, redraw_on_ready));
-        }
+        self.pending_images.extend(found);
     }
 
     fn forget_images(&mut self) {
@@ -909,8 +910,8 @@ impl Engine for Litehtml {
     fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
         let mut result = Vec::new();
         for (id, view) in self.views.iter_mut() {
-            for (src, baseurl, redraw_on_ready) in view.pending_images.drain(..) {
-                result.push((id, src, baseurl, redraw_on_ready));
+            for (key, redraw_on_ready) in view.pending_images.drain(..) {
+                result.push((id, key, String::new(), redraw_on_ready));
             }
         }
         if !self.remote_content {
@@ -1346,12 +1347,101 @@ mod tests {
         assert_eq!(red_pixels(&engine, id), 2 * 20 * 30);
     }
 
+    /// The addresses of the images to fetch, sorted.
+    fn pending(engine: &mut Litehtml) -> Vec<String> {
+        let images = engine.take_pending_images();
+        let mut images: Vec<_> = images.into_iter().map(|(_, src, ..)| src).collect();
+        images.sort();
+        images
+    }
+
+    #[test]
+    fn same_path_in_two_stylesheets_is_two_images() {
+        let (mut engine, id) = show_at("https://a.example/", "");
+        let sheet = |class| format!(".{class}{{width:20px;height:30px;background:url(i.png)}}");
+        let sheets = ["x", "y"].map(|c| (format!("https://a.example/{c}/s.css"), sheet(c)));
+        engine.set_css_cache(id, sheets.into());
+        let page = "<style>@import 'x/s.css'; @import 'y/s.css'; body{margin:0}</style>\
+                    <div class=x></div><div class=y></div>";
+        load(&mut engine, id, page);
+        let (x, y) = ("https://a.example/x/i.png", "https://a.example/y/i.png");
+        assert_eq!(pending(&mut engine), [x, y]);
+
+        let png = decode_data_uri(RED_PNG).unwrap();
+        engine.load_image_from_bytes(id, y, &png, true);
+        engine.flush_staged_images(id, SIZE);
+        assert_eq!(red_pixels(&engine, id), 20 * 30);
+        // The second box starts in row 30.
+        let pixels = engine.get_view(id).pixels();
+        assert_ne!(pixels.data()[..4], RED);
+        assert_eq!(pixels.data()[800 * 4 * 30..][..4], RED);
+        assert!(pending(&mut engine).is_empty());
+    }
+
+    #[test]
+    fn image_in_page_and_stylesheet_is_requested_once() {
+        let (mut engine, id) = show_at("https://a.example/dir/page", "");
+        let sheet = "p{background:url(../i.png)} div{background:url(/i.png)}".to_string();
+        let sheets = [("https://a.example/css/s.css".to_string(), sheet)];
+        engine.set_css_cache(id, sheets.into());
+        let page = "<style>@import '/css/s.css'; body{margin:0} img{display:block}\
+                    p,div{margin:0;width:20px;height:30px}</style>\
+                    <img src='../i.png'><img src='//a.example/i.png'>\
+                    <img src='HTTPS://a.example:443/i.png'><p></p><div></div>";
+        load(&mut engine, id, page);
+        let address = "https://a.example/i.png";
+        assert_eq!(pending(&mut engine), [address]);
+        let png = decode_data_uri(RED_PNG).unwrap();
+        engine.load_image_from_bytes(id, address, &png, false);
+        engine.flush_staged_images(id, SIZE);
+        assert_eq!(red_pixels(&engine, id), 5 * 20 * 30);
+        assert!(pending(&mut engine).is_empty());
+    }
+
+    #[test]
+    fn image_keys() {
+        const PAGE: &str = "https://a.example/dir/page";
+        const SHEET: &str = "https://b.example/css/s.css";
+        let long = format!("https://a.example/{}", "a".repeat(MAX_BASE_LEN));
+        for (page, sheet, src, key) in [
+            (PAGE, SHEET, "i.png", "https://b.example/css/i.png"),
+            (PAGE, SHEET, "/i.png", "https://b.example/i.png"),
+            (PAGE, SHEET, "//c.example/i.png", "https://c.example/i.png"),
+            (PAGE, SHEET, "http://c.example/i", "http://c.example/i"),
+            (PAGE, "", "i.png", "https://a.example/dir/i.png"),
+            (PAGE, "http://[", "i.png", "https://a.example/dir/i.png"),
+            ("", "", "i.png", "i.png"),
+            (&long, "", "i.png", "i.png"),
+            (&long, SHEET, "i.png", "https://b.example/css/i.png"),
+            ("", "", "//c.example/i.png", "//c.example/i.png"),
+            ("", "", "https://c.example/i", "https://c.example/i"),
+            ("http://[", "http://[", "i.png", "i.png"),
+            (PAGE, SHEET, "cid:a@B", "cid:a@B"),
+            (PAGE, SHEET, "", ""),
+            (PAGE, "", "", ""),
+            (PAGE, SHEET, "data:,x y", "data:,x y"),
+            (PAGE, SHEET, "\n DaTa:broken", "\n DaTa:broken"),
+            (
+                PAGE,
+                SHEET,
+                "d\u{e9}t\u{e9}",
+                "https://b.example/css/d%C3%A9t%C3%A9",
+            ),
+        ] {
+            let mut container = WebviewContainer::new(1, 1, 1.0);
+            container.base_url = page.to_string();
+            assert_eq!(container.image_key(src, sheet), key, "{page} {sheet}");
+        }
+    }
+
     #[test]
     fn base_href_applies_to_links_and_images() {
         let page = "https://a.example/dir/page";
+        let too_long = format!("<base href='/{}/'>", "a".repeat(MAX_BASE_LEN));
         for (url, base, expected) in [
             (page, "", "https://a.example/dir/"),
             (page, "<base href='/x/'>", "https://a.example/x/"),
+            (page, &too_long, "https://a.example/dir/"),
             (
                 page,
                 "<base target=_blank><base href=/1/><base href=/2/>",
