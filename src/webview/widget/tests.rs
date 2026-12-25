@@ -276,6 +276,35 @@ fn cursor_leaving_the_window_is_sent_if_it_was_inside() {
     let left = state.send(mouse::Event::CursorLeft, NOWHERE);
     assert_eq!(left, forwarded(mouse::Event::CursorLeft, 10.0, 10.0));
     assert_eq!(state.send(mouse::Event::CursorLeft, NOWHERE), None);
+
+    // Without a move before it.
+    state.send(pressed(LEFT), at(110.0, 60.0));
+    state.send(released(LEFT), at(110.0, 60.0));
+    let left = state.send(moved(), at(10.0, 60.0));
+    assert_eq!(left, forwarded(mouse::Event::CursorLeft, 10.0, 10.0));
+}
+
+#[test]
+fn new_widget_tells_a_hovered_view_that_the_cursor_left() {
+    let focus = Focus::default();
+    let hovered = |id| Input {
+        id,
+        has_cursor: true,
+        ..input(&focus)
+    };
+    let left = [forwarded(mouse::Event::CursorLeft, 0.0, 0.0).unwrap()];
+    let mut state = InputState::default();
+    assert_eq!(hovered(VIEW).sent(&mut state, redraw()), left);
+    assert_eq!(hovered(VIEW).sent(&mut state, redraw()), []);
+    assert_eq!(hovered(VIEW + 1).sent(&mut state, redraw()), left);
+    assert_eq!(input(&focus).sent(&mut state, redraw()), []);
+    assert_eq!(hovered(VIEW).sent(&mut state, redraw()), []);
+
+    // It would cancel a click that started before the first frame.
+    let mut state = InputState::default();
+    state.send(pressed(LEFT), at(110.0, 60.0));
+    let sent = hovered(VIEW).sent(&mut state, redraw());
+    assert_eq!(sent, [ViewEvent::Focus(VIEW, true)]);
 }
 
 #[test]
@@ -296,6 +325,7 @@ fn input(focus: &Focus) -> Input<'_, fn(ViewEvent) -> ViewEvent> {
         scale_observer: Arc::new(AtomicU32::new(0)),
         focus,
         takes_tab: false,
+        has_cursor: false,
         cursor: Interaction::Text,
         to_action: |event| event,
     }
@@ -354,6 +384,7 @@ fn operate(state: &mut InputState, other: &mut InputState, operation: impl Opera
     let focus = Focus::default();
     let frame = ImageFrame {
         image: &image,
+        patch: &[],
         scale: 1.0,
         selection_rects: &[],
         scroll_y: 0.0,
@@ -548,6 +579,7 @@ fn state_outlives_the_widget() {
     let widget = || -> Element<'_, ViewEvent> {
         let frame = ImageFrame {
             image: &image,
+            patch: &[],
             scale: 1.0,
             selection_rects: &[],
             scroll_y: 0.0,

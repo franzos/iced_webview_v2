@@ -164,8 +164,22 @@ pub trait Engine {
     fn get_title(&self, id: ViewId) -> String;
     /// Gets current cursor status from view
     fn get_cursor(&self, id: ViewId) -> Interaction;
-    /// Gets the frame drawn on the CPU. Blitz draws on the GPU and returns a 1x1 image.
+    /// Gets the frame drawn on the CPU. Blitz draws on the GPU and returns a 1x1 image. In litehtml
+    /// it's the whole page without its `:hover` and `:active` styles.
     fn get_view(&self, id: ViewId) -> &ImageInfo;
+
+    /// Rows that cover the ones of `get_view()`, each image with its first row. It has the width of
+    /// the frame.
+    #[doc(hidden)]
+    fn get_patch(&self, _id: ViewId) -> &[(u32, ImageInfo)] {
+        &[]
+    }
+
+    /// Whether a view has to hear that the cursor left, or it keeps its hover styles.
+    #[doc(hidden)]
+    fn has_cursor(&self, _id: ViewId) -> bool {
+        false
+    }
 
     /// Current vertical scroll offset (logical pixels).
     fn get_scroll_y(&self, _id: ViewId) -> f32 {

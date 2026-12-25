@@ -159,7 +159,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 
 ### Rendering
 
-- **litehtml** draws the whole page on the CPU and shows it as an iced image. It also works with iced's software renderer.
+- **litehtml** draws the whole page on the CPU and shows it as an iced image, with hover styles in a second one on top. It also works with iced's software renderer.
 - **Blitz** draws the visible part with Vello on iced's own `wgpu` device, straight into a texture.
 - **Servo** and **CEF** draw on the CPU, and new frames are uploaded to a texture.
 
@@ -233,7 +233,7 @@ cargo run --example webview --no-default-features --features blitz
 - **No JavaScript, no history, no text input** - static rendering only.
 - **Limited CSS** - flexbox, but no grid and no `calc()`. Works well for table-based layouts and simple pages.
 - **Stylesheets** - `<link>` works for `PageType::Url`, and so does `@import` in those files. `PageType::Html` only gets its own `<style>`.
-- **No `:hover`** - the cursor changes, but hover styles aren't drawn.
+- **Hover styles** - `:hover` and `:active` change colors, backgrounds and borders, but not the layout: larger or bold text can be cut off, and an element with `display: none` doesn't appear, so menus stay closed. Scrolling the page removes them until the mouse moves.
 - **Scrolling** - only the page scrolls, not elements with `overflow: auto`.
 
 ### Servo
@@ -259,7 +259,6 @@ cargo run --example webview --no-default-features --features blitz
 ## TODO
 
 - **sRGB surfaces** - correct colors with Blitz in the build and iced's `web-colors` off.
-- **litehtml `:hover`** - litehtml tracks the hover state, but nothing redraws.
 - **Async rendering** - layout and painting run on the UI thread, in litehtml and Blitz.
 - **Servo and CEF text selection** - return the selected text from `get_selected_text()`.
 
@@ -272,7 +271,7 @@ cargo run --example webview --no-default-features --features blitz
 | **Floats** | No | Yes | Yes | Yes |
 | **CSS variables** | Yes | Yes | Yes | Yes |
 | **Tables** | Yes | Yes | Yes | Yes |
-| **`:hover` styles** | Yes | No | Yes | Yes |
+| **`:hover` styles** | Yes | Yes, without layout | Yes | Yes |
 | **Text input** | Yes | No | Yes | Yes |
 | **Copy** | `on_copy` or system clipboard | `on_copy` | System clipboard | System clipboard |
 | **Paste** | Yes, with `on_action` | No | Yes | Yes |

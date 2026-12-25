@@ -106,6 +106,27 @@ const CASES: &[Case] = &[
             assert_peak(750);
         },
     },
+    // The page is as large as in the case above. Every move restyles and paints the whole view.
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml hover 2.0",
+        fixed: true,
+        run: || {
+            let html = "<style>*:hover{background:#eee;color:red}</style><div>".to_string();
+            let html = html + &"<p>x".repeat(20_000) + "<div style='height:9999999px'>";
+            let (mut engine, id) = render::<iced_webview::Litehtml>(&html, 2.0);
+            engine.scroll(id, iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 });
+            for step in 0..100 {
+                move_mouse(&mut engine, id, 10.0 * step as f32);
+                let rows = engine.get_patch(id).iter().map(|(_, rows)| {
+                    assert!(rows.image_width() * rows.image_height() * 4 < 2 << 20);
+                    rows.image_height()
+                });
+                assert!((1..=2 * 1082).contains(&rows.sum::<u32>()));
+            }
+            assert_peak(600);
+        },
+    },
     #[cfg(feature = "litehtml")]
     Case {
         name: "litehtml selectors",
@@ -1179,10 +1200,15 @@ fn assert_hovers(selectors: &str) {
     let (mut engine, id) = render::<iced_webview::Litehtml>(&html, 1.0);
     assert_height(engine.get_content_height(id), 10.0, 32_768.0);
     for y in [25.0, 500.0, 25.0] {
-        let position = iced::Point::new(9.0, y);
-        let moved = iced::mouse::Event::CursorMoved { position };
-        engine.handle_mouse_event(id, position, moved);
+        move_mouse(&mut engine, id, y);
     }
+}
+
+#[cfg(feature = "litehtml")]
+fn move_mouse(engine: &mut iced_webview::Litehtml, id: ViewId, y: f32) {
+    let position = iced::Point::new(9.0, y);
+    let moved = iced::mouse::Event::CursorMoved { position };
+    engine.handle_mouse_event(id, position, moved);
 }
 
 fn assert_height(height: f32, min: f32, max: f32) {

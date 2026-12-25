@@ -48,6 +48,8 @@ pub(crate) struct InputState {
     resize_sent: Option<(ViewId, Size<u32>, Size<u32>)>,
     /// The same for the scale: two windows can show views of one webview.
     scale_sent: Option<(ViewId, f32, f32)>,
+    /// The view drawn last.
+    shown: Option<ViewId>,
 }
 
 impl InputState {
@@ -116,6 +118,7 @@ impl InputState {
                     self.pressed_outside = over.is_none();
                 }
                 let point = over?;
+                self.enter();
                 if !self.pressed.contains(&button) {
                     self.pressed.push(button);
                 }
@@ -140,12 +143,7 @@ impl InputState {
             }
             mouse::Event::CursorMoved { .. } if over.is_some() || !self.pressed.is_empty() => {
                 let point = position?;
-                if !self.inside {
-                    // A view that competed for the size or the scale may be gone.
-                    self.resize_sent = None;
-                    self.scale_sent = None;
-                }
-                self.inside = true;
+                self.enter();
                 point
             }
             mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft => {
@@ -156,6 +154,14 @@ impl InputState {
         };
         self.last = point;
         Some(ViewEvent::Mouse(event, point))
+    }
+
+    fn enter(&mut self) {
+        if !std::mem::replace(&mut self.inside, true) {
+            // A view that competed for the size or the scale may be gone.
+            self.resize_sent = None;
+            self.scale_sent = None;
+        }
     }
 
     /// Compare the scale of the view with the one of the window.
@@ -203,6 +209,7 @@ struct Input<'a, F> {
     scale_observer: Arc<AtomicU32>,
     focus: &'a Focus,
     takes_tab: bool,
+    has_cursor: bool,
     cursor: Interaction,
     to_action: F,
 }
@@ -226,6 +233,12 @@ impl<F> Input<'_, F> {
             Event::Window(window::Event::RedrawRequested(_)) => {
                 if let (None, Some(id)) = (&focus, self.focus.abandoned()) {
                     shell.publish((self.to_action)(ViewEvent::Focus(id, false)));
+                }
+                // The widget that knew about the cursor may be gone.
+                let is_new = state.shown.replace(self.id) != Some(self.id);
+                if is_new && self.has_cursor && state.pressed.is_empty() {
+                    let left = ViewEvent::Mouse(mouse::Event::CursorLeft, state.last);
+                    shell.publish((self.to_action)(left));
                 }
                 window_scale.and_then(|window_scale| {
                     self.scale_observer
@@ -278,6 +291,7 @@ where
         scale_observer: Arc::clone(scale_observer),
         focus,
         takes_tab: engine.takes_tab(),
+        has_cursor: engine.has_cursor(id),
         cursor: engine.get_cursor(id),
         to_action,
     };
@@ -298,6 +312,7 @@ where
 
     let frame = ImageFrame {
         image: engine.get_view(id),
+        patch: engine.get_patch(id),
         scale,
         selection_rects: engine.get_selection_rects(id),
         scroll_y: engine.get_scroll_y(id),
@@ -396,6 +411,8 @@ where
 /// Shows an image of the whole page, moved by the scroll offset.
 struct ImageFrame<'a> {
     image: &'a ImageInfo,
+    /// Images that cover rows of `image`, by the first row.
+    patch: &'a [(u32, ImageInfo)],
     /// The scale the image was drawn at.
     scale: f32,
     selection_rects: &'a [[f32; 4]],
@@ -418,23 +435,33 @@ where
 
         // Pages without a background are transparent.
         fill(renderer, bounds, Color::WHITE);
-        renderer.with_layer(bounds, |renderer| {
-            // The size the image was drawn at, so its pixels match those of the screen.
-            let image_bounds = Rectangle {
-                x: bounds.x,
-                y: bounds.y - self.scroll_y,
-                width: self.image.image_width() as f32 / self.scale,
-                height: self.image.image_height() as f32 / self.scale,
-            };
-            renderer.draw_image(
-                image::Image::new(self.image.as_handle())
-                    .filter_method(image::FilterMethod::Nearest),
-                image_bounds,
-                *viewport,
-            );
-        });
+        // Whole pixels, rounded like in iced's wgpu renderer. The software renderer doesn't round,
+        // and would show a seam around the patch.
+        let pixel = |length: f32| (length * self.scale + 0.001).round();
+        let origin = Point::new(pixel(bounds.x), pixel(bounds.y - self.scroll_y));
+        // The size an image was drawn at, so its pixels match those of the screen.
+        let place = |row: u32, image: &ImageInfo| Rectangle {
+            x: origin.x / self.scale,
+            y: (origin.y + row as f32) / self.scale,
+            width: image.image_width() as f32 / self.scale,
+            height: image.image_height() as f32 / self.scale,
+        };
+        let draw = |renderer: &mut Renderer, row, image: &ImageInfo| {
+            let handle = image::Image::new(image.as_handle());
+            let handle = handle.filter_method(image::FilterMethod::Nearest);
+            renderer.draw_image(handle, place(row, image), *viewport);
+        };
+        renderer.with_layer(bounds, |renderer| draw(renderer, 0, self.image));
 
         // Within one layer, iced draws images above quads.
+        if !self.patch.is_empty() {
+            renderer.with_layer(bounds, |renderer| {
+                for (row, image) in self.patch {
+                    fill(renderer, place(*row, image), Color::WHITE);
+                    draw(renderer, *row, image);
+                }
+            });
+        }
         if !self.selection_rects.is_empty() {
             renderer.with_layer(bounds, |renderer| {
                 for &[x, y, width, height] in self.selection_rects {

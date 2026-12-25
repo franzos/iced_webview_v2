@@ -589,7 +589,8 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     }
 
     /// Get the current view's image info for direct rendering. Blitz draws on the GPU and returns
-    /// a 1x1 image.
+    /// a 1x1 image. In litehtml it's the whole page without its `:hover` and `:active` styles, which
+    /// only [`WebView::view`] shows.
     pub fn current_image(&self) -> Option<&crate::ImageInfo> {
         self.get_current_view_id()
             .map(|id| self.engine.get_view(id))

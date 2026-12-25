@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
-use iced::{Point, Size};
+use iced::{Point, Rectangle, Size};
 use percent_encoding::percent_decode_str;
 
 use super::{Engine, PageType, PixelFormat, ViewId, ViewManager, FRAME_TIME};
@@ -30,6 +30,9 @@ const MAX_FRAME_BYTES: u32 = 256 << 20;
 
 /// Cap for the page URL and `<base href>`. The key of every relative image contains one of them.
 const MAX_BASE_LEN: usize = 2048;
+
+/// iced uploads an image of this size or more in the background, so it shows a few frames late.
+const MAX_STRIP_BYTES: u32 = 2 << 20;
 
 /// Browsers apply the overflow of these two to the window, which the widget scrolls.
 const USER_CSS: &str = "html, body { overflow: visible !important }";
@@ -267,12 +270,123 @@ struct LitehtmlView {
     size: Size<u32>,
     drag_origin: Option<(f32, f32)>,
     drag_active: bool,
+    /// Where the cursor is in the view.
+    pointer: Option<Point>,
+    /// Top and bottom of what `:hover` and `:active` changed, in document coordinates.
+    changed: Option<(f32, f32)>,
+    /// The visible part of `changed`: rows that cover `last_frame`, by their first row.
+    patch: Vec<(u32, ImageInfo)>,
 }
 
 impl LitehtmlView {
     fn scroll_to(&mut self, y: f32) {
         let max_scroll = (self.content_height - self.size.height as f32).max(0.0);
-        self.scroll_y = y.clamp(0.0, max_scroll);
+        let before = std::mem::replace(&mut self.scroll_y, y.clamp(0.0, max_scroll));
+        if self.scroll_y == before {
+            return;
+        }
+        // Finding the element at the cursor for every step is too slow on long pages.
+        self.unhover();
+        if self.drag_origin.is_some() {
+            // Releasing the button only clicks a hovered link.
+            self.hover();
+        }
+    }
+
+    /// Update the hover styles and the cursor to what is at `pointer`.
+    fn hover(&mut self) {
+        let bounds =
+            Rectangle::with_size(Size::new(self.size.width as f32, self.size.height as f32));
+        let Some(point) = self.pointer.filter(|&point| bounds.contains(point)) else {
+            self.unhover();
+            self.cursor = Interaction::Idle;
+            return;
+        };
+        if let Some(state) = &mut self.doc_state {
+            let y = point.y + self.scroll_y;
+            let restyled = state.doc.on_mouse_over(point.x, y, point.x, y);
+            self.show_changes(restyled);
+        }
+        self.cursor = css_cursor_to_interaction(self.container().inner().cursor());
+    }
+
+    /// Go back to the styles of `last_frame`.
+    fn unhover(&mut self) {
+        if let Some(state) = &mut self.doc_state {
+            state.doc.on_mouse_leave();
+        }
+        self.changed = None;
+        self.patch.clear();
+    }
+
+    /// Paint what a mouse event changed. The outer elements hovered before it can still be.
+    fn show_changes(&mut self, restyled: bool) {
+        let Some(state) = self.doc_state.as_ref().filter(|_| restyled) else {
+            return;
+        };
+        let mut boxes = state.doc.redraw_boxes();
+        if boxes.is_empty() {
+            // `tbody` and the like have none.
+            boxes.push(Position {
+                height: f32::MAX,
+                ..Position::default()
+            });
+        }
+        let (top, bottom) = self.changed.unwrap_or((f32::MAX, f32::MIN));
+        self.changed = Some(boxes.iter().fold((top, bottom), |(top, bottom), b| {
+            (top.min(b.y), bottom.max(b.y + b.height))
+        }));
+        self.paint_patch();
+    }
+
+    fn paint_patch(&mut self) {
+        self.patch.clear();
+        let Some((top, bottom)) = self.changed else {
+            return;
+        };
+        // Backgrounds are rounded to whole document pixels, so one more on both sides.
+        let top = top.max(self.scroll_y) - 1.0;
+        let bottom = bottom.min(self.scroll_y + self.size.height as f32) + 1.0;
+        let scale = self.container().inner().scale_factor();
+        let first = (top * scale).floor() as u32;
+        let end = ((bottom * scale).ceil() as u32).min(self.last_frame.image_height());
+        if first >= end {
+            return;
+        }
+
+        // Elements outside of the clip aren't drawn, not even a letter that sticks out into it.
+        let clip_top = ((first as f32 / scale).floor() - 20.0).max(0.0);
+        let clip_bottom = ((end as f32 / scale).ceil() + 20.0).min(frame_height(self) as f32);
+        let clip = Position {
+            x: 0.0,
+            y: clip_top,
+            width: self.size.width as f32,
+            height: clip_bottom - clip_top,
+        };
+        let inner = self.container_mut().inner_mut();
+        inner.set_paint_area(0, first, u32::MAX, end - first);
+        if let Some(state) = &mut self.doc_state {
+            state.doc.draw(DrawContext(0), 0.0, 0.0, Some(clip));
+        }
+
+        let inner = self.container().inner();
+        let width = inner.width();
+        let rows = ((MAX_STRIP_BYTES - 1) / (width * 4)).max(1);
+        let strips = inner.pixels().chunks((rows * width * 4) as usize);
+        self.patch = (first..)
+            .step_by(rows as usize)
+            .zip(strips)
+            .map(|(row, strip)| {
+                let mut pixels = strip.to_vec();
+                unpremultiply_rgba(&mut pixels);
+                let height = strip.len() as u32 / 4 / width;
+                (
+                    row,
+                    ImageInfo::new(pixels, PixelFormat::Rgba, width, height),
+                )
+            })
+            .collect();
+        self.container_mut().inner_mut().set_paint_area(0, 0, 0, 0);
     }
 
     /// Take over the images the container has found. It can't tell whether it has any.
@@ -312,6 +426,10 @@ impl Drop for LitehtmlView {
 ///
 /// No JavaScript, history or text input. It draws the whole page into one image, so scrolling
 /// doesn't redraw it. A page is cut at 32,768 px, or earlier if the image would exceed 256 MiB.
+///
+/// `:hover` and `:active` styles are drawn on top of it and don't change the layout: larger text can
+/// be cut off, and elements with `display: none` don't appear. Scrolling the page removes them until
+/// the mouse moves.
 ///
 /// Images load over http(s) and from `data:` URLs, up to 128 images and 64 MB per page.
 /// Stylesheets that a page links to, and the ones those import, load for [`PageType::Url`] only.
@@ -421,15 +539,21 @@ fn rebuild_document(view: &mut LitehtmlView) {
     view.scroll_to(view.scroll_y);
 }
 
+/// The height of the frame in logical pixels.
+fn frame_height(view: &LitehtmlView) -> u32 {
+    // `rebuild_document` keeps the content height within `max_render_height`. A short page still
+    // paints its background over the whole view.
+    let scale = view.container().inner().scale_factor();
+    let max_height = max_render_height(view.size.width, scale);
+    (view.content_height.ceil() as u32).max(view.size.height.min(max_height))
+}
+
 /// Draw the document into the pixel buffer and capture `last_frame`.
 ///
 /// Resizes the pixel buffer to the full content height, which layout doesn't see.
 fn capture_frame(view: &mut LitehtmlView) {
     let w = view.size.width;
-    // `rebuild_document` keeps the content height within `max_render_height`. A short page still
-    // paints its background over the whole view.
-    let max_height = max_render_height(w, view.container().inner().scale_factor());
-    let full_h = (view.content_height.ceil() as u32).max(view.size.height.min(max_height));
+    let full_h = frame_height(view);
 
     // Frees the previous frame, or three of them exist below.
     view.last_frame = ImageInfo::blank(1, 1);
@@ -448,7 +572,8 @@ fn capture_frame(view: &mut LitehtmlView) {
     let inner = view.container_mut().inner_mut();
     let (phys_w, phys_h) = (inner.width(), inner.height());
     let mut pixels = inner.pixels().to_vec();
-    inner.resize(1, 1);
+    // Frees the buffer and keeps the size of the document, which `paint_patch` needs.
+    inner.set_paint_area(0, 0, 0, 0);
     unpremultiply_rgba(&mut pixels);
     view.last_frame = ImageInfo::new(pixels, PixelFormat::Rgba, phys_w, phys_h);
     view.needs_render = false;
@@ -503,6 +628,8 @@ fn render_view(view: &mut LitehtmlView) {
         return;
     }
 
+    view.unhover();
+
     if view.html.is_empty() {
         rebuild_document(view);
         let scale = view.container().inner().scale_factor();
@@ -521,6 +648,7 @@ fn render_view(view: &mut LitehtmlView) {
     } else {
         draw_view(view);
     }
+    view.hover();
     view.collect_images();
 }
 
@@ -641,6 +769,9 @@ impl Engine for Litehtml {
             size,
             drag_origin: None,
             drag_active: false,
+            pointer: None,
+            changed: None,
+            patch: Vec::new(),
         };
 
         render_view(&mut view);
@@ -701,10 +832,12 @@ impl Engine for Litehtml {
                 };
                 view.drag_origin = Some((point.x, point.y));
                 view.drag_active = false;
+                view.pointer = Some(point);
                 if let Some(ref mut state) = view.doc_state {
                     let doc_y = point.y + view.scroll_y;
-                    state.doc.on_lbutton_down(point.x, doc_y, point.x, doc_y);
+                    let restyled = state.doc.on_lbutton_down(point.x, doc_y, point.x, doc_y);
                     state.selection.clear();
+                    view.show_changes(restyled);
                 }
                 view.selection_rects.clear();
             }
@@ -713,12 +846,8 @@ impl Engine for Litehtml {
                     return;
                 };
 
-                // Notify litehtml of mouse movement for :hover and cursor updates
-                if let Some(ref mut state) = view.doc_state {
-                    let doc_y = point.y + view.scroll_y;
-                    state.doc.on_mouse_over(point.x, doc_y, point.x, doc_y);
-                }
-                view.cursor = css_cursor_to_interaction(view.container().inner().cursor());
+                view.pointer = Some(point);
+                view.hover();
 
                 if let Some((ox, oy)) = view.drag_origin {
                     let dx = point.x - ox;
@@ -766,7 +895,8 @@ impl Engine for Litehtml {
                 // Always notify litehtml to clear :active pseudo-class state
                 if let Some(ref mut state) = view.doc_state {
                     let doc_y = point.y + view.scroll_y;
-                    state.doc.on_lbutton_up(point.x, doc_y, point.x, doc_y);
+                    let restyled = state.doc.on_lbutton_up(point.x, doc_y, point.x, doc_y);
+                    view.show_changes(restyled);
                 }
                 // Discard anchor clicks produced during text selection.
                 if was_dragging {
@@ -775,10 +905,8 @@ impl Engine for Litehtml {
             }
             mouse::Event::CursorLeft => {
                 if let Some(view) = self.views.get_mut(id) {
-                    if let Some(ref mut state) = view.doc_state {
-                        state.doc.on_mouse_leave();
-                    }
-                    view.cursor = Interaction::Idle;
+                    view.pointer = None;
+                    view.hover();
                 }
             }
             _ => {}
@@ -793,15 +921,11 @@ impl Engine for Litehtml {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
-        match delta {
-            mouse::ScrollDelta::Lines { y, .. } => {
-                view.scroll_y -= y * 40.0;
-            }
-            mouse::ScrollDelta::Pixels { y, .. } => {
-                view.scroll_y -= y;
-            }
-        }
-        view.scroll_to(view.scroll_y);
+        let distance = match delta {
+            mouse::ScrollDelta::Lines { y, .. } => y * 40.0,
+            mouse::ScrollDelta::Pixels { y, .. } => y,
+        };
+        view.scroll_to(view.scroll_y - distance);
     }
 
     fn goto(&mut self, id: ViewId, page_type: PageType) {
@@ -871,6 +995,14 @@ impl Engine for Litehtml {
     fn get_view(&self, id: ViewId) -> &ImageInfo {
         static BLANK: std::sync::LazyLock<ImageInfo> = std::sync::LazyLock::new(ImageInfo::default);
         self.views.get(id).map(|v| &v.last_frame).unwrap_or(&BLANK)
+    }
+
+    fn get_patch(&self, id: ViewId) -> &[(u32, ImageInfo)] {
+        self.views.get(id).map_or(&[], |v| &v.patch)
+    }
+
+    fn has_cursor(&self, id: ViewId) -> bool {
+        self.views.get(id).is_some_and(|v| v.pointer.is_some())
     }
 
     fn get_scroll_y(&self, id: ViewId) -> f32 {
@@ -1123,6 +1255,278 @@ mod tests {
         let empty = work(&|engine| engine.goto(id, PageType::Html(String::new())));
         assert_eq!(empty, (true, none()));
         assert_eq!(work(&|engine| engine.remove_view(id)), (false, none()));
+    }
+
+    fn mouse(engine: &mut Litehtml, id: ViewId, event: mouse::Event, x: f32, y: f32) {
+        engine.handle_mouse_event(id, Point::new(x, y), event);
+    }
+
+    fn move_to(engine: &mut Litehtml, id: ViewId, x: f32, y: f32) {
+        let position = Point::new(x, y);
+        mouse(engine, id, mouse::Event::CursorMoved { position }, x, y);
+    }
+
+    fn scroll(engine: &mut Litehtml, id: ViewId, y: f32) {
+        engine.scroll(id, mouse::ScrollDelta::Pixels { x: 0.0, y: -y });
+    }
+
+    /// The pixels of the frame, with the patch on top.
+    fn shown(engine: &Litehtml, id: ViewId) -> Vec<u8> {
+        let frame = engine.get_view(id);
+        let mut pixels = frame.pixels().data().to_vec();
+        for (row, rows) in engine.get_patch(id) {
+            assert_eq!(rows.image_width(), frame.image_width());
+            let start = (row * frame.image_width() * 4) as usize;
+            let rows = rows.pixels();
+            pixels[start..][..rows.data().len()].copy_from_slice(rows.data());
+        }
+        pixels
+    }
+
+    const HOVER_PAGE: &str = "<style>body{margin:0} a{display:block;height:50px}\
+                              a:hover{background:#f00}</style><a>x</a><a>y</a><a>z</a>";
+
+    #[test]
+    fn hover_is_painted_over_the_frame() {
+        let (mut engine, id) = show(HOVER_PAGE);
+        let frame = engine.get_view(id).as_handle();
+        let red_rows = |engine: &Litehtml| {
+            let pixels = shown(engine, id);
+            let rows = pixels.chunks(800 * 4).enumerate();
+            rows.filter_map(|(i, row)| row.ends_with(&RED).then_some(i))
+                .collect::<Vec<_>>()
+        };
+        for (y, expected) in [(75.0, 50..100), (125.0, 100..150), (300.0, 0..0)] {
+            move_to(&mut engine, id, 5.0, y);
+            assert_eq!(red_rows(&engine), expected.collect::<Vec<_>>());
+            assert_eq!(engine.get_view(id).as_handle(), frame);
+            assert_eq!(engine.tick(id), None);
+        }
+
+        move_to(&mut engine, id, 5.0, 75.0);
+        let patch = engine.get_patch(id)[0].1.as_handle();
+        move_to(&mut engine, id, 9.0, 80.0);
+        assert_eq!(engine.get_patch(id)[0].1.as_handle(), patch);
+        mouse(&mut engine, id, mouse::Event::CursorLeft, 9.0, 80.0);
+        assert!(engine.get_patch(id).is_empty() && !engine.has_cursor(id));
+        assert_eq!(engine.get_view(id).as_handle(), frame);
+        assert_eq!(engine.tick(id), None);
+    }
+
+    /// The same page with the style on hover, and always.
+    fn hovered_and_drawn(size: Size<u32>, scale: f32, page: &str) -> [(Litehtml, ViewId); 2] {
+        ["div:hover", "div"].map(|selector| {
+            let mut engine = Litehtml::default();
+            engine.set_scale_factor(scale);
+            let html = format!(
+                "<style>body{{margin:0;font:17px/1.13 serif}} div{{padding:3.3px;border:1px solid}}\
+                 {selector}{{background:rgba(255,200,0,.5);color:#c00}}</style>{page}"
+            );
+            let id = engine.new_view(size, Some(PageType::Html(html)));
+            (engine, id)
+        })
+    }
+
+    #[test]
+    fn patch_equals_a_full_draw() {
+        let page = "<style>html{background:#ccc}</style>".to_string()
+            + &"<ul><li>x</ul><p>x</p>".repeat(3)
+            + "<div>Lorem <b>ipsum</b></div>";
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for height in [81, 601] {
+                let size = Size::new(333, height);
+                let [(mut engine, id), (drawn, other)] = hovered_and_drawn(size, scale, &page);
+                assert!(shown(&engine, id) != shown(&drawn, other));
+                scroll(&mut engine, id, 1e6);
+                let bottom = engine.get_content_height(id) - engine.get_scroll_y(id);
+                move_to(&mut engine, id, 20.0, bottom - 9.0);
+                // At 1.25 and 1.5, the last row of the page isn't a whole one.
+                assert!(
+                    shown(&engine, id) == shown(&drawn, other),
+                    "{scale} {height}"
+                );
+            }
+        }
+    }
+
+    type Change<'a> = &'a dyn Fn(&mut Litehtml, ViewId);
+
+    #[test]
+    fn hover_follows_every_change() {
+        let img = "https://a.example/1.png";
+        let page = format!("<p>x</p><img src='{img}'><div>x</div><p style='height:900px'>");
+        let style = "<style>div{height:100px} div:hover{background:#f00}</style>";
+        let html = format!("{style}{page}");
+        let fresh = |change: Change| {
+            let (mut engine, id) = show(&html);
+            change(&mut engine, id);
+            engine.request_render(id);
+            (engine, id)
+        };
+        let png = decode_data_uri(RED_PNG).unwrap();
+        let changes: [Change; 6] = [
+            &|engine, id| scroll(engine, id, 40.0),
+            &|engine, _| engine.resize(Size::new(300, 200)),
+            &|engine, _| engine.set_scale_factor(1.5),
+            &|engine, id| {
+                engine.load_image_from_bytes(id, img, &png, false);
+                engine.flush_staged_images(id, SIZE);
+            },
+            &|engine, id| engine.goto(id, PageType::Html(format!("<p>{html}"))),
+            &|engine, id| engine.refresh(id),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let (mut engine, id) = show(&html);
+            move_to(&mut engine, id, 20.0, 100.0);
+            assert!(!engine.get_patch(id).is_empty());
+            change(&mut engine, id);
+            engine.request_render(id);
+
+            let (mut expected, other) = fresh(*change);
+            let unhovered = shown(&expected, other);
+            if i == 0 {
+                assert!(shown(&engine, id) == unhovered);
+                move_to(&mut engine, id, 20.0, 100.0);
+            }
+            move_to(&mut expected, other, 20.0, 100.0);
+            assert!(!expected.get_patch(other).is_empty(), "{i}");
+            assert!(shown(&engine, id) == shown(&expected, other), "{i}");
+            mouse(&mut engine, id, mouse::Event::CursorLeft, 0.0, 0.0);
+            assert!(shown(&engine, id) == unhovered, "{i}");
+        }
+    }
+
+    #[test]
+    fn outer_element_stays_hovered() {
+        let (mut engine, id) = show(
+            "<style>body{margin:0} div{height:100px} div:hover{background:#f00}\
+             a:hover{color:#00f}</style><div><a>x</a></div>",
+        );
+        move_to(&mut engine, id, 500.0, 5.0);
+        let before = shown(&engine, id);
+        move_to(&mut engine, id, 3.0, 8.0);
+        let after = shown(&engine, id);
+        assert!(before != after);
+        assert!(before[800 * 4 * 50..] == after[800 * 4 * 50..]);
+
+        load(&mut engine, id, "<p>x");
+        assert!(engine.get_patch(id).is_empty());
+    }
+
+    #[test]
+    fn view_too_small_for_the_cursor_is_not_hovered() {
+        let (mut engine, id) = show(HOVER_PAGE);
+        move_to(&mut engine, id, 5.0, 75.0);
+        resize(&mut engine, id, 300, 60);
+        assert!(engine.get_patch(id).is_empty());
+    }
+
+    #[test]
+    fn pressed_link_is_active() {
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let (mut engine, id) = show(
+            "<style>body{margin:0} a{display:block;height:1000px} a:hover{background:#f00}\
+             a:active{background:#00f}</style><a href='https://a.example/'>x</a>",
+        );
+        let color = |engine: &Litehtml| {
+            let first = engine.get_patch(id).first();
+            first.map(|(_, rows)| rows.pixels().data().as_chunks().0[20])
+        };
+        // Without a move before it, like on a touch screen.
+        let left = mouse::Button::Left;
+        mouse(
+            &mut engine,
+            id,
+            mouse::Event::ButtonPressed(left),
+            5.0,
+            75.0,
+        );
+        assert_eq!(color(&engine), Some(BLUE));
+        mouse(
+            &mut engine,
+            id,
+            mouse::Event::ButtonReleased(left),
+            5.0,
+            75.0,
+        );
+        assert_eq!(color(&engine), Some(RED));
+        assert!(take_link(&mut engine, id).is_some());
+
+        // The part that comes into view is painted too.
+        mouse(
+            &mut engine,
+            id,
+            mouse::Event::ButtonPressed(left),
+            5.0,
+            75.0,
+        );
+        scroll(&mut engine, id, 300.0);
+        let rows = |(_, rows): &(u32, ImageInfo)| rows.image_height();
+        assert_eq!(engine.get_patch(id).iter().map(rows).sum::<u32>(), 602);
+        mouse(
+            &mut engine,
+            id,
+            mouse::Event::ButtonReleased(left),
+            5.0,
+            75.0,
+        );
+        assert!(take_link(&mut engine, id).is_some());
+
+        mouse(
+            &mut engine,
+            id,
+            mouse::Event::ButtonPressed(left),
+            5.0,
+            75.0,
+        );
+        move_to(&mut engine, id, 5.0, 700.0);
+        assert_eq!(color(&engine), None);
+        move_to(&mut engine, id, 5.0, 300.0);
+        assert_eq!(color(&engine), Some(RED));
+    }
+
+    #[test]
+    fn restyled_without_a_box_repaints_what_is_visible() {
+        let (mut engine, id) = show(
+            "<style>body{margin:0} tbody:hover{color:#f00}</style><table><tbody><tr><td>x</table>\
+             <p style='height:2000px'>",
+        );
+        move_to(&mut engine, id, 8.0, 12.0);
+        let patch = engine.get_patch(id);
+        assert_eq!((patch[0].0, patch[0].1.image_height()), (0, 601));
+    }
+
+    #[test]
+    fn patch_is_cut_into_strips() {
+        let mut engine = Litehtml::default();
+        engine.set_scale_factor(2.0);
+        let page = "<style>*:hover{color:#f00}</style><p style='height:5000px'>x";
+        let id = engine.new_view(Size::new(1920, 1080), Some(PageType::Html(page.into())));
+        scroll(&mut engine, id, 1000.0);
+        move_to(&mut engine, id, 100.0, 100.0);
+        let mut next = 1998;
+        for (row, rows) in engine.get_patch(id) {
+            assert_eq!(*row, next);
+            assert!(rows.pixels().data().len() < 2 << 20);
+            next += rows.image_height();
+        }
+        assert_eq!(next, 2000 + 2160 + 2);
+    }
+
+    #[test]
+    fn image_of_a_hover_style_shows_once_it_arrives() {
+        let img = "https://a.example/1.png";
+        let (mut engine, id) = show(&format!(
+            "<style>body{{margin:0}} a{{display:block;height:50px}}\
+             a:hover{{background:url({img})}}</style><a>x</a>"
+        ));
+        move_to(&mut engine, id, 5.0, 5.0);
+        assert_eq!(pending(&mut engine), [img]);
+        engine.load_image_from_bytes(id, img, &decode_data_uri(RED_PNG).unwrap(), true);
+        engine.flush_staged_images(id, SIZE);
+        assert_eq!(shown(&engine, id)[..4], RED);
+        assert_eq!(red_pixels(&engine, id), 0);
+        assert!(pending(&mut engine).is_empty());
     }
 
     #[test]
