@@ -1,10 +1,12 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
+use iced::advanced::mouse::{click, Click};
 use iced::keyboard::{self, key::Named};
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
@@ -422,6 +424,26 @@ struct CefView {
     cursor_position: Point,
     /// Event flags of the pressed mouse buttons.
     buttons: u32,
+    clicks: Clicks,
+}
+
+/// The last click of each mouse button.
+#[derive(Default)]
+struct Clicks(HashMap<mouse::Button, Click>);
+
+impl Clicks {
+    fn press(&mut self, button: mouse::Button, point: Point) {
+        let click = Click::new(point, button, self.0.get(&button).copied());
+        self.0.insert(button, click);
+    }
+
+    fn count(&self, button: mouse::Button) -> c_int {
+        match self.0.get(&button).map(Click::kind) {
+            None | Some(click::Kind::Single) => 1,
+            Some(click::Kind::Double) => 2,
+            Some(click::Kind::Triple) => 3,
+        }
+    }
 }
 
 impl CefView {
@@ -873,6 +895,7 @@ impl Engine for Cef {
             size,
             cursor_position: Point::ORIGIN,
             buttons: 0,
+            clicks: Clicks::default(),
         };
         self.views.insert(view)
     }
@@ -960,18 +983,19 @@ impl Engine for Cef {
 
         match event {
             mouse::Event::ButtonPressed(button) => {
-                if let Some((button, flag)) = iced_button_to_cef(button) {
+                if let Some((cef_button, flag)) = iced_button_to_cef(button) {
                     view.buttons |= flag;
+                    view.clicks.press(button, point);
                     host.send_mouse_click_event(
                         Some(&view.mouse_event(self.modifiers)),
-                        button,
+                        cef_button,
                         0,
-                        1,
+                        view.clicks.count(button),
                     );
                 }
             }
             mouse::Event::ButtonReleased(button) => {
-                if let Some((button, flag)) = iced_button_to_cef(button) {
+                if let Some((cef_button, flag)) = iced_button_to_cef(button) {
                     // Something above the view can have taken the press.
                     if view.buttons & flag != 0 {
                         view.shared.borrow_mut().clicked = Some(Instant::now());
@@ -979,9 +1003,9 @@ impl Engine for Cef {
                     view.buttons &= !flag;
                     host.send_mouse_click_event(
                         Some(&view.mouse_event(self.modifiers)),
-                        button,
+                        cef_button,
                         1,
-                        1,
+                        view.clicks.count(button),
                     );
                 }
             }
@@ -1279,6 +1303,26 @@ mod tests {
         state.clicked = Instant::now().checked_sub(CLICK_TIMEOUT);
         state.new_window(Some(&CefString::from(link)), 1);
         assert_eq!(state.link, None);
+    }
+
+    #[test]
+    fn click_count() {
+        let (left, right) = (mouse::Button::Left, mouse::Button::Right);
+        let mut clicks = Clicks::default();
+        assert_eq!(clicks.count(left), 1);
+        let mut press = |button, x| {
+            clicks.press(button, Point::new(x, 0.0));
+            (clicks.count(left), clicks.count(right))
+        };
+        assert_eq!(press(left, 0.0), (1, 1));
+        assert_eq!(press(left, 1.0), (2, 1));
+        assert_eq!(press(right, 1.0), (2, 1));
+        assert_eq!(press(left, 1.0), (3, 1));
+        assert_eq!(press(right, 1.0), (3, 2));
+        assert_eq!(press(left, 50.0), (1, 2));
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert_eq!(press(left, 50.0), (1, 2));
+        assert_eq!(press(left, 50.0), (2, 2));
     }
 
     /// An opaque image of one color, and the red of each pixel of an image.
