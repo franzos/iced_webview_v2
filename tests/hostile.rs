@@ -367,6 +367,24 @@ const CASES: &[Case] = &[
         fixed: true,
         run: servo_links,
     },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo goto",
+        fixed: true,
+        run: servo_goto,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo retry",
+        fixed: true,
+        run: servo_retry,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo twice",
+        fixed: true,
+        run: servo_twice,
+    },
 ];
 
 /// Reads neither the network, while remote content is off, nor local files.
@@ -529,8 +547,7 @@ fn servo_links() {
 
     let mut engine = iced_webview::Servo::default();
     assert!(engine.set_remote_content(false));
-    let start = PageType::Html("<title>start</title>".to_string());
-    let id = engine.new_view(Size::new(400, 300), Some(start));
+    let id = engine.new_view(Size::new(400, 300), None);
     let run = |engine: &mut iced_webview::Servo, time| {
         let end = Instant::now() + Duration::from_millis(time);
         let mut links = Vec::new();
@@ -542,9 +559,6 @@ fn servo_links() {
         }
         links
     };
-    while engine.get_title(id) != "start" {
-        run(&mut engine, 10);
-    }
     let mut pages = 0;
     let mut show = |engine: &mut iced_webview::Servo, page: &str| {
         pages += 1;
@@ -596,8 +610,14 @@ fn servo_links() {
     click(&mut engine, id);
     engine.refresh(id);
     assert_eq!(run(&mut engine, 700), [""; 0], "a click before a refresh");
-    for leave in [Engine::refresh, Engine::go_back, Engine::go_forward] {
+    let actions = [Engine::refresh, Engine::go_back, Engine::go_forward];
+    for (index, leave) in actions.into_iter().enumerate() {
         show(&mut engine, &opens[0]);
+        if index == 2 {
+            // To the same page, shown for the first action.
+            engine.go_back(id);
+            assert_eq!(run(&mut engine, 300), [""; 0]);
+        }
         click(&mut engine, id);
         for _ in 0..50 {
             thread::sleep(Duration::from_millis(10));
@@ -608,6 +628,315 @@ fn servo_links() {
     }
     assert_eq!(engine.get_url(id), "about:blank");
     assert!(listener.accept().is_err(), "something was requested");
+}
+
+/// Answers with the path as the title. `/hang` never gets an answer, `/slow` one after 900 ms.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+struct Site {
+    address: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(all(feature = "servo", target_os = "linux"))]
+impl Site {
+    fn new() -> Self {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let log = log.clone();
+                thread::spawn(move || {
+                    let mut line = String::new();
+                    let _ = BufReader::new(&stream).read_line(&mut line);
+                    let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                    log.lock().unwrap().push(path.clone());
+                    if path.starts_with("/hang") {
+                        thread::sleep(TIMEOUT);
+                    }
+                    let delay = match path.as_str() {
+                        "/nothing" => 50,
+                        path if path.starts_with("/slow") => 900,
+                        _ => 0,
+                    };
+                    thread::sleep(Duration::from_millis(delay));
+                    let (status, mime) = match path.as_str() {
+                        "/nothing" => ("204 No Content", "text/html"),
+                        "/download" => ("200 OK", "application/octet-stream"),
+                        _ => ("200 OK", "text/html"),
+                    };
+                    let page = "<title>/</title><img src=/image><a href=/slow-link \
+                                style='position:fixed;left:0;top:0;width:100%;height:100px'>x</a>\
+                                <script>const go = new URLSearchParams(location.search).get('go');\
+                                if (go) setInterval(() => location = go, 50);\
+                                document.title = location.pathname + ' ' + \
+                                [innerWidth, devicePixelRatio, document.hasFocus()]</script>";
+                    let _ = write!(
+                        &stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n"
+                    );
+                    if status == "200 OK" {
+                        let _ = (&stream).write_all(page.as_bytes());
+                    }
+                });
+            }
+        });
+        Self { address, requests }
+    }
+
+    fn page(&self, path: &str) -> PageType {
+        PageType::Url(format!("{}{path}", self.address))
+    }
+
+    /// Waits until a view shows a page, which has to be its only request.
+    fn shows(&self, engine: &mut iced_webview::Servo, id: ViewId, path: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !engine.get_title(id).starts_with(&format!("{path} ")) {
+            assert!(Instant::now() < end, "{path}: {}", engine.get_title(id));
+            run(engine, 10);
+        }
+        assert!(engine.get_url(id).ends_with(path));
+        assert_eq!(self.count(path), 1, "{path}");
+    }
+
+    fn count(&self, path: &str) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|request| *request == path).count()
+    }
+}
+
+#[cfg(all(feature = "servo", target_os = "linux"))]
+const SIZE: Size<u32> = Size::new(400, 300);
+
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn run(engine: &mut iced_webview::Servo, time: u64) {
+    let end = Instant::now() + Duration::from_millis(time);
+    while Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+        engine.update();
+        engine.render();
+    }
+}
+
+/// The last page the app asks for is shown, and every page is requested once.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_goto() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    for on in [true, false] {
+        engine.set_remote_content(on);
+        let name = |path: &str| format!("{path}-{on}");
+
+        // The first page never arrives.
+        let id = engine.new_view(SIZE, Some(site.page(&name("/hang"))));
+        run(&mut engine, 300);
+        engine.goto(id, site.page(&name("/after-hang")));
+        // There is nowhere to go.
+        engine.go_back(id);
+        engine.go_forward(id);
+        site.shows(&mut engine, id, &name("/after-hang"));
+        assert_eq!(site.count(&name("/hang")), 1);
+
+        // It arrives later.
+        let id = engine.new_view(SIZE, Some(site.page(&name("/slow"))));
+        run(&mut engine, 100);
+        engine.goto(id, site.page(&name("/after-slow")));
+        site.shows(&mut engine, id, &name("/after-slow"));
+        run(&mut engine, 800);
+        engine.go_back(id);
+        site.shows(&mut engine, id, &name("/slow"));
+        engine.go_forward(id);
+        site.shows(&mut engine, id, &name("/after-slow"));
+
+        // Before the first page is requested.
+        let id = engine.new_view(SIZE, Some(site.page(&name("/first"))));
+        engine.goto(id, site.page(&name("/second")));
+        site.shows(&mut engine, id, &name("/second"));
+        engine.go_back(id);
+        site.shows(&mut engine, id, &name("/first"));
+        let id = engine.new_view(SIZE, None);
+        engine.goto(id, site.page(&name("/after-none")));
+        site.shows(&mut engine, id, &name("/after-none"));
+        engine.refresh(id);
+        run(&mut engine, 500);
+        assert_eq!(site.count(&name("/after-none")), 2);
+
+        // One entry in the history.
+        let id = engine.new_view(SIZE, Some(site.page(&name("/slow-blank"))));
+        run(&mut engine, 100);
+        engine.goto(id, PageType::Url(" About:Blank".into()));
+        run(&mut engine, 1500);
+        assert_eq!(engine.get_url(id), "about:blank");
+        engine.go_back(id);
+        site.shows(&mut engine, id, &name("/slow-blank"));
+
+        // Without updates for a while, and refreshed before it's requested.
+        let id = engine.new_view(SIZE, Some(site.page(&name("/before-refresh"))));
+        site.shows(&mut engine, id, &name("/before-refresh"));
+        engine.goto(id, site.page(&name("/slow-refresh")));
+        run(&mut engine, 100);
+        engine.goto(id, site.page(&name("/after-refresh")));
+        engine.refresh(id);
+        thread::sleep(Duration::from_millis(1000));
+        site.shows(&mut engine, id, &name("/after-refresh"));
+        run(&mut engine, 500);
+        for path in ["/before-refresh", "/after-refresh"] {
+            assert_eq!(site.count(&name(path)), 1);
+        }
+
+        // Left with the history before it's requested.
+        let id = engine.new_view(SIZE, Some(site.page(&name("/one"))));
+        site.shows(&mut engine, id, &name("/one"));
+        engine.goto(id, site.page(&name("/two")));
+        site.shows(&mut engine, id, &name("/two"));
+        engine.goto(id, site.page(&name("/hang-back")));
+        run(&mut engine, 100);
+        engine.goto(id, site.page(&name("/after-back")));
+        engine.go_back(id);
+        run(&mut engine, 2500);
+        site.shows(&mut engine, id, &name("/one"));
+        assert_eq!(site.count(&name("/after-back")), 0);
+
+        // A frame that loads the same page isn't the page. Only one, and early: Servo hangs if the
+        // page around a frame goes away while the frame loads.
+        let wanted = name("/framed");
+        let frames = format!(
+            "<title>frames</title><body><script>setTimeout(() => {{\
+             const frame = document.body.appendChild(document.createElement('iframe'));\
+             frame.contentWindow.location = '{}{wanted}' }}, 400)</script>",
+            site.address
+        );
+        let id = engine.new_view(SIZE, Some(PageType::Html(frames)));
+        while engine.get_title(id) != "frames" {
+            run(&mut engine, 10);
+        }
+        engine.goto(id, site.page(&name("/slow-framed")));
+        run(&mut engine, 100);
+        engine.goto(id, site.page(&wanted));
+        let end = Instant::now() + Duration::from_secs(10);
+        while !engine.get_url(id).ends_with(&wanted) {
+            assert!(Instant::now() < end, "a frame took the page's place");
+            run(&mut engine, 10);
+        }
+        assert_eq!(site.count(&wanted), if on { 2 } else { 1 });
+
+        // A view that was closed requests nothing anymore.
+        let id = engine.new_view(SIZE, Some(site.page(&name("/closed"))));
+        thread::sleep(Duration::from_millis(300));
+        engine.remove_view(id);
+        run(&mut engine, 500);
+        assert_eq!(site.count(&name("/closed")), 0);
+    }
+}
+
+/// A page that Servo dropped is only asked for until it's requested or something else comes up.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_retry() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    engine.set_remote_content(false);
+
+    // Loads that fail aren't repeated, and keep the history.
+    let refused = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let pages = [&refused, "mailto:a@b.example", "x-unknown:x"].map(|url| url.to_string());
+    let pages = pages.map(PageType::Url).into_iter();
+    let pages = pages.chain([site.page("/nothing"), site.page("/download")]);
+    let views: Vec<_> = pages
+        .enumerate()
+        .map(|(index, page)| {
+            let path = format!("/before-{index}");
+            let id = engine.new_view(SIZE, Some(site.page(&path)));
+            site.shows(&mut engine, id, &path);
+            engine.goto(id, page);
+            (id, path)
+        })
+        .collect();
+    run(&mut engine, 3000);
+    for (id, path) in views {
+        if !engine.get_url(id).ends_with(&path) {
+            engine.go_back(id);
+        }
+        site.shows(&mut engine, id, &path);
+    }
+    assert_eq!(site.count("/nothing"), 1);
+    assert_eq!(site.count("/download"), 1);
+
+    // The app's page is no permission for the page before it.
+    let id = engine.new_view(SIZE, Some(site.page("/left")));
+    site.shows(&mut engine, id, "/left");
+    engine.goto(id, site.page("/right"));
+    site.shows(&mut engine, id, "/right");
+    engine.goto(id, site.page("/slow-thief?go=/stolen"));
+    run(&mut engine, 100);
+    engine.goto(id, site.page("/stolen"));
+    engine.go_back(id);
+    run(&mut engine, 2000);
+    assert_eq!(site.count("/stolen"), 0);
+
+    // Turned on during the retry. The page was asked for without remote content.
+    let images = site.count("/image");
+    engine.set_scale_factor(2.0);
+    let id = engine.new_view(SIZE, Some(site.page("/hang-switch")));
+    run(&mut engine, 300);
+    engine.set_focus(id, false);
+    engine.goto(id, site.page("/after-switch"));
+    engine.set_remote_content(true);
+    site.shows(&mut engine, id, "/after-switch");
+    assert_eq!(engine.get_title(id), "/after-switch 400,2,false");
+    while engine.get_cursor(id) != iced::mouse::Interaction::Pointer {
+        // Servo doesn't report a cursor that was a pointer from the start.
+        for y in [290.0, 50.0] {
+            let position = iced::Point::new(50.0, y);
+            let moved = iced::mouse::Event::CursorMoved { position };
+            engine.handle_mouse_event(id, position, moved);
+            run(&mut engine, 200);
+        }
+    }
+    assert_eq!(site.count("/image"), images);
+
+    // A link the user follows meanwhile wins. The app's page is tried again after 250 ms, so the
+    // click has to come first.
+    let followed = (0..5).any(|index| {
+        let (before, after) = (format!("/before-click-{index}"), format!("/after-{index}"));
+        let id = engine.new_view(SIZE, Some(site.page(&before)));
+        site.shows(&mut engine, id, &before);
+        run(&mut engine, 300);
+        let start = site.requests.lock().unwrap().len();
+        engine.goto(id, site.page("/nothing"));
+        while site.requests.lock().unwrap().len() == start {
+            run(&mut engine, 1);
+        }
+        engine.goto(id, site.page(&after));
+        run(&mut engine, 100);
+        click(&mut engine, id);
+        run(&mut engine, 2700);
+        let requests = site.requests.lock().unwrap()[start..].to_vec();
+        let position = |path: &str| requests.iter().position(|request| request == path);
+        match (position("/slow-link"), position(&after)) {
+            (Some(link), Some(page)) => assert!(page < link, "the link was replaced"),
+            (link, _) => return link.is_some(),
+        }
+        false
+    });
+    assert!(followed);
+}
+
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_twice() {
+    use iced_webview::Servo;
+
+    let first = Servo::try_new().unwrap();
+    assert!(Servo::try_new().is_err());
+    let webview = iced_webview::advanced::WebView::<Servo, ()>::with_engine(first);
+    assert_eq!(webview.subscription().units(), 2);
+    drop(webview);
+    assert!(Servo::try_new().is_err());
 }
 
 /// The page learns about the focus, which gives it no permission to navigate.

@@ -44,9 +44,8 @@
 //! # Updates
 //!
 //! Pages load, scroll and animate while the webview gets [`Action::Update`]. `subscription()` sends
-//! it while there's something to do. It exists for litehtml and Blitz, and for Servo in
-//! [`basic::WebView`]. Elsewhere, send [`Action::Update`] or [`advanced::Action::UpdateAll`] from a
-//! timer, for example every 16 ms.
+//! it while there's something to do. It exists for litehtml, Blitz and Servo. With CEF, send
+//! [`Action::Update`] or [`advanced::Action::UpdateAll`] from a timer, for example every 16 ms.
 //!
 //! Without updates, [`basic::WebView`] still shows [`PageType::Html`] with litehtml and Blitz, but:
 //!

@@ -60,14 +60,12 @@ pub enum Action {
 
 /// The Advanced WebView widget that creates and shows webview(s).
 ///
-/// **Important:** Use `subscription()` with litehtml and Blitz. With Servo and CEF, send
-/// [`Action::UpdateAll`] from a timer. Without updates, Servo and CEF show nothing, and litehtml
-/// and Blitz don't redraw after a resize.
+/// **Important:** Use `subscription()`, or send [`Action::UpdateAll`] from a timer with CEF. Without
+/// updates, Servo and CEF show nothing, and litehtml and Blitz don't redraw after a resize.
 ///
 /// ```rust,ignore
 /// fn subscription(&self) -> iced::Subscription<Message> {
-///     iced::time::every(std::time::Duration::from_millis(16))
-///         .map(|_| Message::WebView(Action::UpdateAll))
+///     self.webview.subscription().map(Message::WebView)
 /// }
 /// ```
 ///
@@ -504,6 +502,15 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 ViewEvent::Mouse(event, point) => Action::SendMouseEvent(id, event, point),
             },
         )
+    }
+}
+
+#[cfg(feature = "servo")]
+impl<Message: Send + Clone + 'static> WebView<crate::engines::servo::Servo, Message> {
+    /// Yields [`Action::UpdateAll`] whenever Servo has work to do, and every 500 ms in case that
+    /// was missed. Use it instead of a timer.
+    pub fn subscription(&self) -> iced::Subscription<Action> {
+        self.engine.subscription().map(|_| Action::UpdateAll)
     }
 }
 

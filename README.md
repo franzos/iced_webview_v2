@@ -119,7 +119,7 @@ Use `PageType::Url` to load a URL, or `PageType::Html` to render an HTML string.
 
 ### Updates
 
-Pages load, scroll and animate while the webview gets `Action::Update`. `subscription()` sends it while there's something to do, and an idle page causes no redraws in litehtml and Blitz. It exists for litehtml and Blitz, and for Servo in the basic `WebView`. For CEF, and for Servo in the advanced one, use a timer:
+Pages load, scroll and animate while the webview gets `Action::Update`. `subscription()` sends it while there's something to do, and an idle page causes no redraws in litehtml and Blitz. It exists for litehtml, Blitz and Servo. For CEF, use a timer:
 
 ```rust
 iced::time::every(Duration::from_millis(16)).map(|_| Message::WebView(Action::Update)) // UpdateAll in advanced
@@ -238,7 +238,8 @@ cargo run --example webview --no-default-features --features blitz
 ### Servo
 
 - **No sandbox** - a page that exploits a bug in Servo or SpiderMonkey has the rights of the app.
-- **One per process** - a second `Servo` engine panics.
+- **One per process** - `Servo::try_new()` returns an error for a second engine, `WebView::new()` panics.
+- **Slow pages** - a page asked for while another one is loading shows after that one. If that takes more than two seconds, it replaces the first page and starts a new history for the view.
 - **Popups** - `window.open()` and links with `target=_blank` open no window, `on_action` gets their URL. That takes a click or Enter in the last two seconds, which a script can use too, and one click gives one link at most. A form that uses POST arrives as a plain URL.
 - **Local files** - pages can't load or navigate to `file:` URLs, unless the app opened a `file:` URL itself.
 - **Remote content off** - nothing is loaded over the network but the page itself, and a page can only request another one after a click or Enter in it. Turning it back on starts a new history for a view with its next page or refresh, and `navigator.sendBeacon` stays blocked.
@@ -276,7 +277,7 @@ cargo run --example webview --no-default-features --features blitz
 | **Link clicks** | `on_action` | `on_action` | Followed by the engine, `_blank` in `on_action` | Followed by the engine, `_blank` in `on_action` |
 | **History** | No | No | Yes | Yes |
 | **Remote content switch** | Yes | Yes | Yes | No |
-| **`subscription()`** | Yes | Yes | Basic only | No |
+| **`subscription()`** | Yes | Yes | Yes | No |
 | **Drawn on** | GPU | CPU | CPU | CPU |
 | **iced renderer** | `wgpu` | Any | `wgpu` | `wgpu` |
 | **Process** | The app's | The app's | The app's | Own, sandboxed |
