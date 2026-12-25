@@ -288,37 +288,50 @@ fn wheel_only_inside() {
     assert_eq!(state.send(wheel(), at(10.0, 60.0)), None);
 }
 
-fn input() -> Input<fn(ViewEvent) -> ViewEvent> {
+fn input(focus: &Focus) -> Input<'_, fn(ViewEvent) -> ViewEvent> {
     Input {
         id: VIEW,
         view_size: SIZE,
-        scale: 1.0,
+        scale: 2.0,
         scale_observer: Arc::new(AtomicU32::new(0)),
+        focus,
+        takes_tab: false,
         cursor: Interaction::Text,
         to_action: |event| event,
     }
 }
 
-/// What the widget publishes for an event, and whether it asks for a frame.
-fn publish(
-    input: &Input<impl Fn(ViewEvent) -> ViewEvent>,
-    event: &Event,
-) -> (Vec<ViewEvent>, bool) {
-    let mut bus = shell::Bus::new();
-    let mut shell = Shell::new(&window::Headless, shell::Waker::noop(), &mut bus);
-    let state = &mut InputState::default();
-    input.update(state, event, BOUNDS, NOWHERE, Some(2.0), &mut shell);
-    let frame = shell.redraw_request() == window::RedrawRequest::NextFrame;
-    (bus.into_iter().collect(), frame)
+impl Input<'_, fn(ViewEvent) -> ViewEvent> {
+    /// What the widget publishes for an event, whether it asks for a frame, and whether it
+    /// captures the event.
+    fn publish(
+        &self,
+        state: &mut InputState,
+        event: &Event,
+        cursor: mouse::Cursor,
+    ) -> (Vec<ViewEvent>, bool, bool) {
+        let mut bus = shell::Bus::new();
+        let mut shell = Shell::new(&window::Headless, shell::Waker::noop(), &mut bus);
+        self.update(state, event, BOUNDS, cursor, Some(2.0), &mut shell);
+        let frame = shell.redraw_request() == window::RedrawRequest::NextFrame;
+        let captured = shell.is_event_captured();
+        (bus.into_iter().collect(), frame, captured)
+    }
+
+    fn sent(&self, state: &mut InputState, event: Event) -> Vec<ViewEvent> {
+        self.publish(state, &event, at(110.0, 60.0)).0
+    }
 }
 
 #[test]
 fn new_size_and_scale_are_sent_together() {
+    let focus = Focus::default();
     let input = Input {
         view_size: OTHER,
-        ..input()
+        scale: 1.0,
+        ..input(&focus)
     };
-    let (sent, frame) = publish(&input, &redraw());
+    let (sent, frame, _) = input.publish(&mut InputState::default(), &redraw(), NOWHERE);
     assert_eq!(sent, [ViewEvent::Resize(SIZE), ViewEvent::Scale(2.0)]);
     assert!(!frame);
     assert_eq!(common::detected_scale(&input.scale_observer, 1.0), 2.0);
@@ -327,12 +340,202 @@ fn new_size_and_scale_are_sent_together() {
 #[test]
 fn new_window_scale_asks_for_a_frame() {
     let rescaled = Event::Window(window::Event::Rescaled(2.0));
-    assert_eq!(publish(&input(), &rescaled), (vec![], true));
+    let focus = Focus::default();
+    let published = input(&focus).publish(&mut InputState::default(), &rescaled, NOWHERE);
+    assert_eq!(published, (vec![], true, false));
+}
+
+const GAINED: ViewEvent = ViewEvent::Focus(VIEW, true);
+const LOST: ViewEvent = ViewEvent::Focus(VIEW, false);
+
+/// Runs one of iced's operations on a view next to another focusable widget, which comes first.
+fn operate(state: &mut InputState, other: &mut InputState, operation: impl Operation + 'static) {
+    let image = ImageInfo::blank(1, 1);
+    let focus = Focus::default();
+    let frame = ImageFrame {
+        image: &image,
+        scale: 1.0,
+        selection_rects: &[],
+        scroll_y: 0.0,
+    };
+    let input = input(&focus);
+    let mut widget = ViewWidget { input, frame };
+    let mut tree = Tree::new::<ViewEvent, (), ()>(&widget);
+    tree.state = tree::State::new(std::mem::take(state));
+    let mut next: Option<Box<dyn Operation>> = Some(Box::new(operation));
+    while let Some(mut operation) = next.take() {
+        operation.focusable(Some(&"other".into()), BOUNDS, other);
+        Widget::<ViewEvent, (), ()>::operate(
+            &mut widget,
+            &mut tree,
+            Layout::new(BOUNDS.size()),
+            &BOUNDS,
+            &(),
+            operation.as_mut(),
+        );
+        if let operation::Outcome::Chain(chained) = operation.finish() {
+            next = Some(chained);
+        }
+    }
+    *state = std::mem::take(tree.state.downcast_mut());
+}
+
+#[test]
+fn focus_is_told_once_and_before_the_input() {
+    let focus = Focus::default();
+    let (input, mut state) = (input(&focus), InputState::default());
+    let press = Event::Mouse(pressed(LEFT));
+    let mouse = |event| forwarded(event, 10.0, 10.0).unwrap();
+    assert_eq!(
+        input.sent(&mut state, press.clone()),
+        [GAINED, mouse(pressed(LEFT))]
+    );
+    let key = Event::Keyboard(key_released());
+    let typed = [ViewEvent::Keyboard(key_released())];
+    assert_eq!(input.sent(&mut state, key.clone()), typed);
+
+    let release = Event::Mouse(released(LEFT));
+    assert_eq!(input.sent(&mut state, release), [mouse(released(LEFT))]);
+    let outside = at(10.0, 60.0);
+    assert_eq!(input.publish(&mut state, &press, outside).0, [LOST]);
+    assert_eq!(input.sent(&mut state, key), []);
+}
+
+#[test]
+fn iced_moves_the_focus() {
+    use operation::focusable::{focus as focus_widget, focus_next, focus_previous, unfocus};
+
+    let focus = Focus::default();
+    let (input, mut state) = (input(&focus), InputState::default());
+    let mut other = InputState::default();
+    let key = || Event::Keyboard(key_released());
+    let typed = || ViewEvent::Keyboard(key_released());
+    input.sent(&mut state, Event::Mouse(pressed(LEFT)));
+
+    operate(&mut state, &mut other, focus_widget("other".into()));
+    assert!(other.focused);
+    assert_eq!(input.sent(&mut state, redraw()), [LOST]);
+    assert_eq!(input.sent(&mut state, key()), []);
+
+    operate(&mut state, &mut other, focus_next());
+    assert!(!other.focused);
+    assert_eq!(input.sent(&mut state, key()), [GAINED, typed()]);
+    operate(&mut state, &mut other, focus_previous());
+    assert!(other.focused);
+    assert_eq!(input.sent(&mut state, redraw()), [LOST]);
+    operate(&mut state, &mut other, focus_next());
+    assert_eq!(input.sent(&mut state, redraw()), [GAINED]);
+    operate(&mut state, &mut other, unfocus());
+    assert_eq!(input.sent(&mut state, redraw()), [LOST]);
+}
+
+#[test]
+fn focus_set_during_a_click_elsewhere_stays() {
+    let focus = Focus::default();
+    let (input, mut state) = (input(&focus), InputState::default());
+    let outside = at(10.0, 60.0);
+    let send =
+        |state: &mut InputState, event| input.publish(state, &Event::Mouse(event), outside).0;
+    // A checkbox publishes on press, and the app answers with `focus_next`.
+    send(&mut state, pressed(LEFT));
+    operation::Focusable::focus(&mut state);
+    assert_eq!(send(&mut state, released(LEFT)), [GAINED]);
+    // Something above the view took the press.
+    assert_eq!(send(&mut state, released(LEFT)), [LOST]);
+}
+
+#[test]
+fn focus_returns_with_the_window() {
+    let focus = Focus::default();
+    let (input, mut state) = (input(&focus), InputState::default());
+    let window = |focused| {
+        Event::Window(match focused {
+            true => window::Event::Focused,
+            false => window::Event::Unfocused,
+        })
+    };
+    assert_eq!(input.sent(&mut state, window(false)), []);
+    assert_eq!(input.sent(&mut state, window(true)), []);
+
+    input.sent(&mut state, Event::Mouse(pressed(LEFT)));
+    assert_eq!(input.sent(&mut state, window(false)), [LOST]);
+    assert_eq!(input.sent(&mut state, window(true)), [GAINED]);
+
+    // What iced does in the meantime counts.
+    assert_eq!(input.sent(&mut state, window(false)), [LOST]);
+    operation::Focusable::unfocus(&mut state);
+    assert_eq!(input.sent(&mut state, window(true)), []);
+    assert_eq!(input.sent(&mut state, window(false)), []);
+    operation::Focusable::focus(&mut state);
+    assert_eq!(input.sent(&mut state, redraw()), []);
+    assert_eq!(input.sent(&mut state, window(true)), [GAINED]);
+}
+
+#[test]
+fn focus_follows_the_view_shown() {
+    let focus = Focus::default();
+    let mut state = InputState::default();
+    input(&focus).sent(&mut state, Event::Mouse(pressed(LEFT)));
+    let next = Input {
+        id: VIEW + 1,
+        ..input(&focus)
+    };
+    let gained = [ViewEvent::Focus(VIEW + 1, true)];
+    assert_eq!(next.sent(&mut state, redraw()), gained);
+}
+
+#[test]
+fn view_without_a_widget_loses_the_focus() {
+    let mut focus = Focus::default();
+    let mut state = InputState::default();
+    input(&focus).sent(&mut state, Event::Mouse(pressed(LEFT)));
+    focus.view = Some(VIEW);
+    let mut next = InputState::default();
+    assert_eq!(input(&focus).sent(&mut next, redraw()), []);
+    drop(state);
+    assert_eq!(input(&focus).sent(&mut next, redraw()), [LOST]);
+}
+
+#[test]
+fn tab_stays_in_a_page_that_takes_it() {
+    let focus = Focus::default();
+    let tab = |modifiers| {
+        let key = keyboard::Key::Named(keyboard::key::Named::Tab);
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let captured = |takes_tab, focused, event: &Event| {
+        let input = Input {
+            takes_tab,
+            ..input(&focus)
+        };
+        let mut state = InputState {
+            focused,
+            ..InputState::default()
+        };
+        input.publish(&mut state, event, NOWHERE).2
+    };
+    let (none, shift) = (keyboard::Modifiers::empty(), keyboard::Modifiers::SHIFT);
+    assert!(captured(true, true, &tab(none)));
+    assert!(captured(true, true, &tab(shift)));
+    assert!(!captured(true, true, &tab(keyboard::Modifiers::CTRL)));
+    assert!(!captured(true, true, &tab(keyboard::Modifiers::ALT)));
+    assert!(!captured(true, true, &tab(keyboard::Modifiers::LOGO)));
+    assert!(!captured(true, true, &Event::Keyboard(key_released())));
+    assert!(!captured(true, false, &tab(none)));
+    assert!(!captured(false, true, &tab(none)));
 }
 
 #[test]
 fn cursor_shape_only_over_the_view() {
-    let shape = |cursor| input().mouse_interaction(BOUNDS, cursor);
+    let shape = |cursor| input(&Focus::default()).mouse_interaction(BOUNDS, cursor);
     assert_eq!(shape(at(110.0, 60.0)), Interaction::Text);
     assert_eq!(shape(at(10.0, 60.0)), Interaction::None);
     assert_eq!(shape(NOWHERE), Interaction::None);
@@ -341,6 +544,7 @@ fn cursor_shape_only_over_the_view() {
 #[test]
 fn state_outlives_the_widget() {
     let image = ImageInfo::blank(1, 1);
+    let focus = Focus::default();
     let widget = || -> Element<'_, ViewEvent> {
         let frame = ImageFrame {
             image: &image,
@@ -349,7 +553,7 @@ fn state_outlives_the_widget() {
             scroll_y: 0.0,
         };
         iced::Widget::boxed(ViewWidget {
-            input: input(),
+            input: input(&focus),
             frame,
         })
     };
@@ -367,7 +571,10 @@ fn state_outlives_the_widget() {
 #[test]
 fn state_survives_the_first_page() {
     fn show(engine: &crate::Litehtml, id: ViewId) -> Element<'_, ViewEvent> {
-        view(engine, id, SIZE, 1.0, &Arc::default(), |event| event)
+        static FOCUS: std::sync::LazyLock<Focus> = std::sync::LazyLock::new(Focus::default);
+        view(engine, id, SIZE, 1.0, &Arc::default(), &FOCUS, |event| {
+            event
+        })
     }
     let mut engine = crate::Litehtml::default();
     let id = engine.new_view(SIZE, None);

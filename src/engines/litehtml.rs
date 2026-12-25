@@ -570,6 +570,10 @@ fn update_selection_rects(view: &mut LitehtmlView) {
 }
 
 impl Engine for Litehtml {
+    fn takes_tab(&self) -> bool {
+        false
+    }
+
     fn handles_urls(&self) -> bool {
         false
     }

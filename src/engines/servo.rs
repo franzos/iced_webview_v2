@@ -368,6 +368,7 @@ impl Servo {
             return;
         };
         if let Some((webview, state)) = reopened {
+            webview.set_focused(view.webview.focused());
             view.webview = webview;
             view.delegate_state = state;
         } else {
@@ -573,6 +574,12 @@ impl Engine for Servo {
             }
             view.webview
                 .notify_input_event(InputEvent::Keyboard(KeyboardEvent { event }));
+        }
+    }
+
+    fn set_focus(&mut self, id: ViewId, focused: bool) {
+        if let Some(view) = self.views.get(id) {
+            view.webview.set_focused(focused);
         }
     }
 

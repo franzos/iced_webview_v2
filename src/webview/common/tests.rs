@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use iced::{keyboard, mouse, Point};
+use iced::advanced::renderer::{self, Headless};
+use iced::advanced::widget::Tree;
+use iced::advanced::{shell, Layout, Shell, Widget};
+use iced::{keyboard, mouse, Event, Point};
 
 use super::*;
 use crate::webview::{advanced, basic};
@@ -14,6 +17,7 @@ pub(super) struct Fake {
     views: BTreeMap<ViewId, FakeView>,
     native_urls: bool,
     remote_off: bool,
+    focus: Vec<(ViewId, bool)>,
     frame: ImageInfo,
 }
 
@@ -85,6 +89,9 @@ impl Engine for Fake {
         self.views[&id].selected.clone()
     }
     fn handle_mouse_event(&mut self, _: ViewId, _: Point, _: mouse::Event) {}
+    fn set_focus(&mut self, id: ViewId, focused: bool) {
+        self.focus.push((id, focused));
+    }
     fn scroll(&mut self, _: ViewId, _: mouse::ScrollDelta) {}
     fn goto(&mut self, id: ViewId, page: PageType) {
         let Some(view) = self.views.get_mut(&id) else {
@@ -176,6 +183,8 @@ trait Webview: Sized {
     fn engine(&mut self) -> &mut Fake;
     fn loads(&mut self) -> &mut Loads;
     fn observer(&self) -> &AtomicU32;
+    fn focus(&self) -> &Focus;
+    fn set_focus(&mut self, id: ViewId, focused: bool);
     /// Creates a view and, in `basic`, makes it the current one.
     fn create(&mut self, page: PageType) -> ViewId;
     fn close(&mut self, id: ViewId);
@@ -268,6 +277,12 @@ impl Webview for Basic {
     }
     fn observer(&self) -> &AtomicU32 {
         &self.scale_observer
+    }
+    fn focus(&self) -> &Focus {
+        &self.focus
+    }
+    fn set_focus(&mut self, id: ViewId, focused: bool) {
+        let _ = self.update(basic::Action::Focus(id, focused));
     }
     fn create(&mut self, page: PageType) -> ViewId {
         let _ = self.update(basic::Action::CreateView(page));
@@ -375,6 +390,12 @@ impl Webview for Advanced {
     fn observer(&self) -> &AtomicU32 {
         &self.scale_observer
     }
+    fn focus(&self) -> &Focus {
+        &self.focus
+    }
+    fn set_focus(&mut self, id: ViewId, focused: bool) {
+        let _ = self.update(advanced::Action::Focus(id, focused));
+    }
     fn create(&mut self, page: PageType) -> ViewId {
         let _ = self.update(advanced::Action::CreateView(page));
         *self.engine.views.keys().last().unwrap()
@@ -473,6 +494,9 @@ on_both! {
     new_scale_renders_at_once
     observed_scale_wins
     copy_key_copies_once_per_press
+    one_view_has_the_focus
+    view_nothing_shows_loses_the_focus
+    closed_view_loses_the_focus
 }
 
 const A: &str = "https://a.example/";
@@ -997,6 +1021,223 @@ fn copy_key_copies_once_per_press<W: Webview>() {
 
     webview.copy(id);
     assert_eq!(copies(), ["copy text"]);
+}
+
+/// What the engine was told since the last call.
+fn told<W: Webview>(webview: &mut W) -> Vec<(ViewId, bool)> {
+    std::mem::take(&mut webview.engine().focus)
+}
+
+fn one_view_has_the_focus<W: Webview>() {
+    let mut webview = W::new();
+    let claim = webview.focus().claim();
+    let first = webview.create(html("first"));
+    webview.engine().native_urls = true;
+    let second = webview.create(PageType::Url(A.into()));
+    assert_eq!(told(&mut webview), [(first, false), (second, false)]);
+
+    webview.set_focus(first, true);
+    webview.set_focus(first, true);
+    webview.set_focus(second, true);
+    // The widget of the first view can be later in the tree.
+    webview.set_focus(first, false);
+    let _ = webview.tick();
+    let expected = [(first, true), (first, false), (second, true)];
+    assert_eq!(told(&mut webview), expected);
+    drop(claim);
+    webview.set_focus(second, false);
+    webview.set_focus(second, false);
+    assert_eq!(told(&mut webview), [(second, false)]);
+}
+
+fn view_nothing_shows_loses_the_focus<W: Webview>() {
+    let mut webview = W::new();
+    let id = webview.create(html("page"));
+    let claim = webview.focus().claim();
+    webview.set_focus(id, true);
+    let _ = webview.tick();
+    told(&mut webview);
+    drop(claim);
+    let _ = webview.tick();
+    let _ = webview.tick();
+    assert_eq!(told(&mut webview), [(id, false)]);
+}
+
+fn closed_view_loses_the_focus<W: Webview>() {
+    let mut webview = W::new();
+    let _claim = webview.focus().claim();
+    let id = webview.create(html("page"));
+    webview.set_focus(id, true);
+    told(&mut webview);
+    webview.close(id);
+    assert_eq!(told(&mut webview), [(id, false)]);
+    let next = webview.create(html("next"));
+    assert_eq!(told(&mut webview), [(next, false)]);
+}
+
+#[test]
+fn changing_the_view_moves_the_focus() {
+    let mut webview = Basic::new();
+    let _claim = webview.focus().claim();
+    let first = webview.create(html("first"));
+    let second = webview.create(html("second"));
+    told(&mut webview);
+    webview.show(first);
+    assert_eq!(told(&mut webview), []);
+    webview.set_focus(first, true);
+    webview.show(second);
+    let expected = [(first, true), (first, false), (second, true)];
+    assert_eq!(told(&mut webview), expected);
+}
+
+/// Views next to each other, 100 pixels wide, in iced's widget tree.
+struct Screen {
+    renderer: iced::Renderer,
+    trees: Vec<Tree>,
+}
+
+impl Screen {
+    fn new() -> Self {
+        let settings = renderer::Settings::default();
+        let renderer = <iced::Renderer as Headless>::new(settings, Some("vello-cpu"));
+        Self {
+            renderer: iced::futures::executor::block_on(renderer).unwrap(),
+            trees: Vec::new(),
+        }
+    }
+
+    /// Shows these views, and passes on what they publish. Returns whether one captured the event.
+    fn send<E: Engine + Default>(
+        &mut self,
+        webview: &mut advanced::WebView<E, String>,
+        views: &[ViewId],
+        event: Event,
+        x: f32,
+    ) -> bool {
+        let cursor = mouse::Cursor::Available(Point::new(x, 50.0));
+        let mut bus = shell::Bus::new();
+        let mut shell = Shell::new(&iced::window::Headless, shell::Waker::noop(), &mut bus);
+        self.trees.truncate(views.len());
+        for (index, &id) in views.iter().enumerate() {
+            let mut view: iced::Element<'_, advanced::Action> = webview.view(id);
+            if index == self.trees.len() {
+                self.trees.push(Tree::new(&view));
+            }
+            let tree = &mut self.trees[index];
+            tree.diff(&mut view);
+            let layout = Layout::new(iced::Size::new(100.0, 100.0));
+            let layout = layout.move_to(Point::new(index as f32 * 100.0, 0.0));
+            let bounds = layout.bounds();
+            view.update(
+                tree,
+                &event,
+                layout,
+                cursor,
+                &self.renderer,
+                &mut shell,
+                &bounds,
+            );
+        }
+        let captured = shell.is_event_captured();
+        for action in bus {
+            let _ = webview.update(action);
+        }
+        captured
+    }
+
+    fn click<E: Engine + Default>(
+        &mut self,
+        webview: &mut advanced::WebView<E, String>,
+        views: &[ViewId],
+        x: f32,
+    ) {
+        let button = mouse::Button::Left;
+        for event in [
+            mouse::Event::ButtonPressed(button),
+            mouse::Event::ButtonReleased(button),
+        ] {
+            self.send(webview, views, Event::Mouse(event), x);
+        }
+    }
+}
+
+#[test]
+fn focus_moves_between_widgets_of_one_view() {
+    let mut webview = Advanced::new();
+    let id = webview.create(html("page"));
+    told(&mut webview);
+    let mut screen = Screen::new();
+    let views = [id, id];
+    // To the widget before and to the one after.
+    for x in [150.0, 50.0, 150.0] {
+        screen.click(&mut webview, &views, x);
+        assert_eq!(webview.focus.view, Some(id), "{x}");
+    }
+    assert_eq!(told(&mut webview), [(id, true)]);
+    screen.click(&mut webview, &views, 500.0);
+    assert_eq!(told(&mut webview), [(id, false)]);
+}
+
+#[test]
+fn focus_follows_the_widgets() {
+    let mut webview = Advanced::new();
+    let first = webview.create(html("first"));
+    let second = webview.create(html("second"));
+    told(&mut webview);
+    let mut screen = Screen::new();
+    let views = [first, second];
+    for (x, expected) in [
+        (50.0, [(first, true)].as_slice()),
+        (150.0, &[(first, false), (second, true)]),
+        (50.0, &[(second, false), (first, true)]),
+    ] {
+        screen.click(&mut webview, &views, x);
+        assert_eq!(told(&mut webview), expected);
+    }
+    let window = |event| Event::Window(event);
+    screen.send(
+        &mut webview,
+        &views,
+        window(iced::window::Event::Unfocused),
+        0.0,
+    );
+    assert_eq!(told(&mut webview), [(first, false)]);
+    screen.send(
+        &mut webview,
+        &views,
+        window(iced::window::Event::Focused),
+        0.0,
+    );
+    assert_eq!(told(&mut webview), [(first, true)]);
+
+    screen.click(&mut webview, &views, 150.0);
+    told(&mut webview);
+    let redraw = iced::window::Event::RedrawRequested(Instant::now());
+    screen.send(&mut webview, &[first], window(redraw), 0.0);
+    assert_eq!(told(&mut webview), [(second, false)]);
+}
+
+/// Before its page arrives, too.
+#[cfg(feature = "litehtml")]
+#[test]
+fn tab_leaves_a_view_in_litehtml() {
+    let mut webview = advanced::WebView::<crate::Litehtml, String>::new();
+    let _ = webview.update(advanced::Action::CreateView(PageType::Url(A.into())));
+    let views = webview.engine.view_ids();
+    let mut screen = Screen::new();
+    screen.click(&mut webview, &views, 50.0);
+    assert_eq!(webview.focus.view, Some(views[0]));
+    let key = keyboard::Key::Named(keyboard::key::Named::Tab);
+    let tab = keyboard::Event::KeyPressed {
+        modified_key: key.clone(),
+        key,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    };
+    assert!(!screen.send(&mut webview, &views, Event::Keyboard(tab), 50.0));
 }
 
 /// `subscription()` with litehtml in both webviews: it ends with the work.

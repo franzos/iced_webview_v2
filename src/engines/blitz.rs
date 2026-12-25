@@ -106,6 +106,8 @@ struct BlitzView {
     /// Tracked across CursorMoved events so PointerMove dispatches carry
     /// accurate button state — Blitz uses it to detect drag-selection.
     mouse_buttons: MouseEventButtons,
+    /// The element that gets the focus back with the view.
+    unfocused: Option<NodeId>,
     size: Size<u32>,
     scale: f32,
 }
@@ -345,6 +347,7 @@ fn load_html(view: &mut BlitzView, html: String, remote: bool, color_scheme: Col
     net.page = Url::parse(&view.url).ok();
     view.net = Arc::new(net);
     view.fragment = None;
+    view.unfocused = None;
     view.html = html;
     let mut doc = create_document(view, color_scheme);
     let Some(svgs) = check_elements(&doc) else {
@@ -409,6 +412,12 @@ fn render_view(view: &mut BlitzView) {
     view.last_frame = ImageInfo::blank(1, 1);
 }
 
+/// The element with the focus. Blitz itself falls back to the root element.
+fn focused_element(doc: &BaseDocument) -> Option<NodeId> {
+    let id = doc.get_focussed_node_id()?;
+    doc.get_node(id)?.is_focussed().then_some(id)
+}
+
 /// Extract the `<title>` text. Blitz has no JavaScript, so the title is
 /// fixed once the document is parsed.
 fn document_title(doc: &BaseDocument) -> String {
@@ -466,6 +475,7 @@ impl Engine for Blitz {
             gpu_frame: Arc::default(),
             needs_render: true,
             mouse_buttons: MouseEventButtons::None,
+            unfocused: None,
             size: Size::new(size.width.max(1), size.height.max(1)),
             scale: self.scale_factor,
         };
@@ -532,6 +542,24 @@ impl Engine for Blitz {
                 };
                 doc.handle_ui_event(UiEvent::new(data, now()));
             }
+        }
+    }
+
+    fn set_focus(&mut self, id: ViewId, focused: bool) {
+        let Some(view) = self.views.get_mut(id) else {
+            return;
+        };
+        let Some(ref mut doc) = view.document else {
+            return;
+        };
+        let current = focused_element(doc);
+        if !focused {
+            if current.is_some() {
+                view.unfocused = current;
+                doc.clear_focus();
+            }
+        } else if let Some(element) = view.unfocused.take().filter(|_| current.is_none()) {
+            doc.set_focus_to(element);
         }
     }
 
@@ -933,6 +961,40 @@ mod tests {
             assert_eq!(text, "Aa@b", "{key}");
         }
         assert_eq!(send(character("c"), character("c"), none), "c");
+    }
+
+    #[test]
+    fn focus_leaves_and_returns() {
+        let field = "<style>body{margin:0}</style><input style='width:300px;height:30px'>";
+        let (mut engine, id) = page(field);
+        let type_a = |engine: &mut Blitz| {
+            engine.request_render(id);
+            let key = character("a");
+            engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::empty()));
+            input_text(engine, id)
+        };
+        // Without a focused element there is nothing to leave or return to.
+        engine.set_focus(id, false);
+        engine.set_focus(id, true);
+        assert_eq!(type_a(&mut engine), "");
+
+        click(&mut engine, id, 20.0);
+        assert_eq!(type_a(&mut engine), "a");
+        engine.set_focus(id, false);
+        engine.set_focus(id, false);
+        assert!(engine.tick(id).is_some());
+        engine.request_render(id);
+        assert_eq!(engine.tick(id), None);
+        assert_eq!(type_a(&mut engine), "a");
+        engine.set_focus(id, true);
+        assert_eq!(type_a(&mut engine), "aa");
+        engine.request_render(id);
+        assert_eq!(engine.tick(id), None);
+
+        engine.set_focus(id, false);
+        engine.goto(id, PageType::Html(field.to_string()));
+        engine.set_focus(id, true);
+        assert_eq!(type_a(&mut engine), "");
     }
 
     #[test]

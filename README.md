@@ -135,7 +135,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 
 ### Input
 
-- **Focus** - a click in the view gives it the keyboard, a click elsewhere takes it away. Focus set with iced's own focus operations doesn't reach the view.
+- **Focus** - a click in the view gives it the keyboard. A click elsewhere takes it away, and so does `operation::focus` for another widget. The view has no id, but `focus_next` and `focus_previous` reach it. In Blitz, Servo and CEF, Tab then stays inside the page. litehtml only knows Ctrl+C / Cmd+C, which copies, and Tab leaves the view.
 - **Links** - with litehtml and Blitz, a clicked http(s) link arrives in `on_action` as `Action::GoToUrl`. Pass it to `update` to follow it, or handle it yourself. Servo and CEF follow links on their own.
 - **Copying** - with litehtml and Blitz, `on_copy` gets the selected text and the app puts it on the clipboard. Servo and CEF use the system clipboard on their own.
 

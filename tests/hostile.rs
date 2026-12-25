@@ -355,6 +355,12 @@ const CASES: &[Case] = &[
         fixed: true,
         run: servo_requests,
     },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo focus",
+        fixed: true,
+        run: servo_focus,
+    },
 ];
 
 /// Reads neither the network, while remote content is off, nor local files.
@@ -461,6 +467,59 @@ fn servo_requests() {
         engine.get_url(id).ends_with("/refresh")
     });
     assert_eq!(count("POST /beacon"), 0);
+}
+
+/// The page learns about the focus, which gives it no permission to navigate.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_focus() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let page = format!(
+        "<input id=field style='position:fixed;left:0;top:0;width:100%;height:100%'><script>\
+         let log = '';\
+         const show = event => {{ log += event;\
+         document.title = log + ' ' + document.hasFocus() + ' ' + field.value }};\
+         onfocus = () => {{ show('+'); location = '{server}/' }};\
+         onblur = () => {{ show('-'); location = '{server}/' }};\
+         field.oninput = () => show(''); onload = () => setTimeout(show, 100, '')</script>"
+    );
+    let mut engine = iced_webview::Servo::default();
+    assert!(engine.set_remote_content(false));
+    let id = engine.new_view(Size::new(400, 300), Some(PageType::Html(page.clone())));
+    engine.set_focus(id, false);
+    let wait = |engine: &mut iced_webview::Servo, title: &str| {
+        while engine.get_title(id) != title {
+            thread::sleep(Duration::from_millis(10));
+            engine.update();
+            engine.render();
+        }
+    };
+    let settle = |engine: &mut iced_webview::Servo| {
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(10));
+            engine.update();
+        }
+    };
+    wait(&mut engine, "false");
+    engine.set_focus(id, true);
+    wait(&mut engine, "+ true");
+    engine.set_focus(id, false);
+    wait(&mut engine, "+- false");
+    settle(&mut engine);
+    assert!(listener.accept().is_err(), "the page navigated");
+
+    // The view gets a new `WebView`, which keeps the focus.
+    engine.set_remote_content(true);
+    for focused in [false, true] {
+        engine.set_remote_content(false);
+        engine.goto(id, PageType::Html("<title>next</title>".to_string()));
+        wait(&mut engine, "next");
+        engine.set_focus(id, focused);
+        engine.set_remote_content(true);
+        engine.goto(id, PageType::Html(page.clone()));
+        wait(&mut engine, if focused { "true" } else { "false" });
+    }
 }
 
 /// The deepest page Blitz shows, with `html` and `body`.

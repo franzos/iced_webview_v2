@@ -53,6 +53,9 @@ pub enum Action {
     /// Internal: carries the window scale factor queried from iced.
     #[doc(hidden)]
     SetScaleFactor(f32),
+    /// Internal: a view gained or lost the keyboard focus.
+    #[doc(hidden)]
+    Focus(ViewId, bool),
 }
 
 /// The Advanced WebView widget that creates and shows webview(s).
@@ -88,6 +91,7 @@ where
     pub(super) loads: common::Loads,
     /// Window scale factor observed by the widget (f32 bits; `0` = unset).
     pub(super) scale_observer: Arc<AtomicU32>,
+    pub(super) focus: common::Focus,
 }
 
 impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> Default
@@ -116,6 +120,7 @@ impl<Engine: engines::Engine, Message: Send + Clone + 'static> WebView<Engine, M
             action_mapper: None,
             loads: common::Loads::new(),
             scale_observer: Arc::new(AtomicU32::new(0)),
+            focus: common::Focus::default(),
         }
     }
 }
@@ -245,6 +250,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 | Action::Refresh(_)
                 | Action::FetchComplete(..)
         );
+        self.focus.release_abandoned(&mut self.engine);
         let mut tasks = vec![self.apply(action)];
         if report {
             self.report_changes(&mut tasks);
@@ -313,6 +319,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
         match action {
             Action::CloseView(id) => {
+                self.focus.set(&mut self.engine, id, false);
                 self.engine.remove_view(id);
                 self.loads.remove(&id);
                 self.urls.remove(&id);
@@ -439,6 +446,13 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Action::SetScaleFactor(f) => {
                 self.set_scale_factor(common::detected_scale(&self.scale_observer, f));
             }
+            Action::Focus(id, focused) => {
+                // `update` has blurred the view unless another widget of it has the focus.
+                if focused {
+                    self.focus.set(&mut self.engine, id, true);
+                }
+                self.engine.request_render(id);
+            }
         };
 
         Task::batch(tasks)
@@ -456,9 +470,10 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
     /// Like a normal `view()` method in iced, but takes an id of the desired view
     ///
-    /// A click inside gives the view the keyboard focus, a click outside takes it away. Focus set
-    /// with iced's own operations, such as `iced::widget::operation::focus`, doesn't reach the
-    /// view: it keeps the focus while a text input gets it too, and keys go to both.
+    /// A click inside gives the view the keyboard focus, a click outside takes it away, and so does
+    /// `iced::widget::operation::focus` for another widget. The view has no id, but `focus_next`
+    /// and `focus_previous` reach it. In Blitz, Servo and CEF, Tab then moves the focus inside the
+    /// page and doesn't leave it. litehtml only knows Ctrl+C / Cmd+C, which copies.
     ///
     /// Pages without a background are shown on white.
     pub fn view<'a, T: 'a>(&'a self, id: usize) -> Element<'a, Action, T> {
@@ -468,7 +483,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             self.view_size,
             self.scale_factor,
             &self.scale_observer,
+            &self.focus,
             move |event| match event {
+                ViewEvent::Focus(id, focused) => Action::Focus(id, focused),
                 ViewEvent::Resize(size) => Action::Resize(size),
                 ViewEvent::Scale(scale) => Action::SetScaleFactor(scale),
                 ViewEvent::Keyboard(event) => Action::SendKeyboardEvent(id, event),

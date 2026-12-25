@@ -113,6 +113,15 @@ pub trait Engine {
     /// Handles scrolling on view
     fn scroll(&mut self, id: ViewId, delta: mouse::ScrollDelta);
 
+    /// Tell a view that it gained or lost the keyboard focus.
+    #[doc(hidden)]
+    fn set_focus(&mut self, _id: ViewId, _focused: bool) {}
+    /// Whether Tab moves the focus inside a page. If not, the app gets the key.
+    #[doc(hidden)]
+    fn takes_tab(&self) -> bool {
+        true
+    }
+
     /// Go to a specific page type
     fn goto(&mut self, id: ViewId, page_type: PageType);
     /// Refresh specific view

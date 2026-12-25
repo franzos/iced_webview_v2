@@ -62,6 +62,9 @@ pub enum Action {
     /// Internal: carries the window scale factor queried from iced.
     #[doc(hidden)]
     SetScaleFactor(f32),
+    /// Internal: a view gained or lost the keyboard focus.
+    #[doc(hidden)]
+    Focus(ViewId, bool),
 }
 
 /// The Basic WebView widget that creates views and shows one at a time.
@@ -98,6 +101,7 @@ where
     pub(super) loads: common::Loads,
     /// Window scale factor observed by the widget (f32 bits; `0` = unset).
     pub(super) scale_observer: Arc<AtomicU32>,
+    pub(super) focus: common::Focus,
 }
 
 impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView<Engine, Message> {
@@ -143,6 +147,7 @@ impl<Engine: engines::Engine, Message: Send + Clone + 'static> WebView<Engine, M
             action_mapper: None,
             loads: common::Loads::new(),
             scale_observer: Arc::new(AtomicU32::new(0)),
+            focus: common::Focus::default(),
         }
     }
 }
@@ -270,6 +275,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 | Action::Refresh
                 | Action::FetchComplete(..)
         );
+        self.focus.release_abandoned(&mut self.engine);
         let mut tasks = vec![self.apply(action)];
         if report {
             self.report_changes(&mut tasks);
@@ -339,6 +345,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Action::ChangeView(index) => {
                 if let Some(view_id) = self.index_as_view_id(index) {
                     self.current_view_index = Some(index as usize);
+                    self.focus.move_to(&mut self.engine, view_id);
                     self.engine.request_render(view_id);
                     tasks.push(self.query_scale_factor());
                 } else {
@@ -351,6 +358,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Action::CloseCurrentView => {
                 if let Some(idx) = self.current_view_index {
                     if let Some(view_id) = self.get_current_view_id() {
+                        self.focus.set(&mut self.engine, view_id, false);
                         self.engine.remove_view(view_id);
                         self.loads.remove(&view_id);
                         self.view_ids.remove(idx);
@@ -369,6 +377,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             }
             Action::CloseView(index) => {
                 if let Some(view_id) = self.index_as_view_id(index) {
+                    self.focus.set(&mut self.engine, view_id, false);
                     self.engine.remove_view(view_id);
                     self.loads.remove(&view_id);
                     self.view_ids.remove(index as usize);
@@ -517,6 +526,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Action::SetScaleFactor(f) => {
                 self.set_scale_factor(common::detected_scale(&self.scale_observer, f));
             }
+            Action::Focus(id, true) => self.focus.set(&mut self.engine, id, true),
+            // `update` has blurred the view unless another widget of it has the focus.
+            Action::Focus(_, false) => {}
         };
 
         if let Some(view_id) = self.get_current_view_id() {
@@ -528,9 +540,10 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
     /// Returns webview widget for the current view
     ///
-    /// A click inside gives the view the keyboard focus, a click outside takes it away. Focus set
-    /// with iced's own operations, such as `iced::widget::operation::focus`, doesn't reach the
-    /// view: it keeps the focus while a text input gets it too, and keys go to both.
+    /// A click inside gives the view the keyboard focus, a click outside takes it away, and so does
+    /// `iced::widget::operation::focus` for another widget. The view has no id, but `focus_next`
+    /// and `focus_previous` reach it. In Blitz, Servo and CEF, Tab then moves the focus inside the
+    /// page and doesn't leave it. litehtml only knows Ctrl+C / Cmd+C, which copies.
     ///
     /// Pages without a background are shown on white.
     pub fn view<'a, T: 'a>(&'a self) -> Element<'a, Action, T> {
@@ -544,7 +557,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             self.view_size,
             self.scale_factor,
             &self.scale_observer,
+            &self.focus,
             move |event| match event {
+                ViewEvent::Focus(id, focused) => Action::Focus(id, focused),
                 ViewEvent::Resize(size) => Action::Resize(size),
                 ViewEvent::Scale(scale) => Action::SetScaleFactor(scale),
                 ViewEvent::Keyboard(event) => Action::SendKeyboardEvent(event),

@@ -210,12 +210,24 @@ wrap_life_span_handler! {
     }
 }
 
+wrap_focus_handler! {
+    struct OsrFocusHandler;
+
+    impl FocusHandler {
+        // Every `load_url` asks for the focus, which another widget can have.
+        fn on_set_focus(&self, _browser: Option<&mut Browser>, source: FocusSource) -> c_int {
+            c_int::from(source == FocusSource::NAVIGATION)
+        }
+    }
+}
+
 wrap_client! {
     struct OsrClient {
         render_handler: RenderHandler,
         display_handler: DisplayHandler,
         life_span_handler: LifeSpanHandler,
         load_handler: LoadHandler,
+        focus_handler: FocusHandler,
     }
 
     impl Client {
@@ -233,6 +245,10 @@ wrap_client! {
 
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(self.load_handler.clone())
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(self.focus_handler.clone())
         }
     }
 }
@@ -618,6 +634,7 @@ impl Engine for Cef {
             display_handler,
             life_span_handler,
             load_handler,
+            OsrFocusHandler::new(),
         );
 
         let window_info = WindowInfo::default().set_as_windowless(0);
@@ -723,6 +740,12 @@ impl Engine for Cef {
         }
     }
 
+    fn set_focus(&mut self, id: ViewId, focused: bool) {
+        if let Some(host) = self.views.get(id).and_then(|view| view.browser.host()) {
+            host.set_focus(c_int::from(focused));
+        }
+    }
+
     fn handle_mouse_event(&mut self, id: ViewId, point: Point, event: mouse::Event) {
         let Some(view) = self.views.get_mut(id) else {
             return;
@@ -736,7 +759,6 @@ impl Engine for Cef {
             mouse::Event::ButtonPressed(button) => {
                 if let Some((button, flag)) = iced_button_to_cef(button) {
                     view.buttons |= flag;
-                    host.set_focus(1);
                     host.send_mouse_click_event(
                         Some(&view.mouse_event(self.modifiers)),
                         button,

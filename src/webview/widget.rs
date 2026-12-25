@@ -3,12 +3,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use iced::advanced::widget::{tree, Meta, Tree};
+use iced::advanced::widget::{operation, tree, Meta, Operation, Tree};
 use iced::advanced::{image, layout, renderer, Layout, Shell, Widget};
 use iced::mouse::{self, Interaction};
 use iced::{keyboard, window, Color, Element, Event, Length, Point, Rectangle, Size};
 
 use crate::engines::Engine;
+use crate::webview::common::Focus;
 use crate::{ImageInfo, ViewId};
 
 #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
@@ -24,16 +25,22 @@ pub(crate) enum ViewEvent {
     Scale(f32),
     Keyboard(keyboard::Event),
     Mouse(mouse::Event, Point),
+    Focus(ViewId, bool),
 }
 
 /// Kept in the widget tree, so it outlives the widget, which is built anew for every message.
 #[derive(Default)]
 pub(crate) struct InputState {
     focused: bool,
+    window_unfocused: bool,
+    /// The view the webview was told to focus, with its claim.
+    told: Option<(ViewId, Arc<()>)>,
     /// Whether the engine still has to be told when the cursor leaves.
     inside: bool,
     /// Buttons pressed inside and not released since.
     pressed: Vec<mouse::Button>,
+    /// Whether the left button was pressed outside and not released since.
+    pressed_outside: bool,
     /// The last point that was forwarded.
     last: Point,
     /// The view, wanted size and view size last sent. Two views of different sizes would
@@ -70,8 +77,28 @@ impl InputState {
                 (self.focused || always).then(|| ViewEvent::Keyboard(event.clone()))
             }
             Event::Mouse(event) => self.mouse(*event, bounds, cursor),
+            Event::Window(window::Event::Focused) => {
+                self.window_unfocused = false;
+                None
+            }
+            Event::Window(window::Event::Unfocused) => {
+                self.window_unfocused = true;
+                None
+            }
             _ => None,
         }
+    }
+
+    /// Compare the focus with what the webview was told.
+    fn update_focus(&mut self, id: ViewId, focus: &Focus) -> Option<ViewEvent> {
+        let wanted = (self.focused && !self.window_unfocused).then_some(id);
+        let told = self.told.as_ref().map(|(id, _)| *id);
+        if wanted == told {
+            return None;
+        }
+        self.told = wanted.map(|id| (id, focus.claim()));
+        let lost = told.map(|id| ViewEvent::Focus(id, false));
+        wanted.map(|id| ViewEvent::Focus(id, true)).or(lost)
     }
 
     fn mouse(
@@ -86,6 +113,7 @@ impl InputState {
             mouse::Event::ButtonPressed(button) => {
                 if button == mouse::Button::Left {
                     self.focused = over.is_some();
+                    self.pressed_outside = over.is_none();
                 }
                 let point = over?;
                 if !self.pressed.contains(&button) {
@@ -101,7 +129,9 @@ impl InputState {
                     }
                     None => {
                         // Something above the view took the press.
-                        if button == mouse::Button::Left {
+                        if button == mouse::Button::Left
+                            && !std::mem::take(&mut self.pressed_outside)
+                        {
                             self.focused = false;
                         }
                         over?
@@ -139,17 +169,45 @@ impl InputState {
     }
 }
 
+impl operation::Focusable for InputState {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn focus(&mut self) {
+        self.focused = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.focused = false;
+    }
+}
+
+/// Tab and Shift+Tab, which move the focus inside a page.
+fn is_tab(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        }) if !(modifiers.control() || modifiers.alt() || modifiers.logo())
+    )
+}
+
 /// The part that doesn't depend on the kind of frame.
-struct Input<F> {
+struct Input<'a, F> {
     id: ViewId,
     view_size: Size<u32>,
     scale: f32,
     scale_observer: Arc<AtomicU32>,
+    focus: &'a Focus,
+    takes_tab: bool,
     cursor: Interaction,
     to_action: F,
 }
 
-impl<F> Input<F> {
+impl<F> Input<'_, F> {
     /// Publish everything the webview has to know. `window_scale` includes the app's own factor.
     fn update<A>(
         &self,
@@ -163,8 +221,12 @@ impl<F> Input<F> {
         F: Fn(ViewEvent) -> A,
     {
         let input = state.update(event, bounds, cursor, self.id, self.view_size);
+        let focus = state.update_focus(self.id, self.focus);
         let rescale = match event {
             Event::Window(window::Event::RedrawRequested(_)) => {
+                if let (None, Some(id)) = (&focus, self.focus.abandoned()) {
+                    shell.publish((self.to_action)(ViewEvent::Focus(id, false)));
+                }
                 window_scale.and_then(|window_scale| {
                     self.scale_observer
                         .store(window_scale.to_bits(), Ordering::Relaxed);
@@ -178,8 +240,11 @@ impl<F> Input<F> {
             }
             _ => None,
         };
-        for event in input.into_iter().chain(rescale) {
+        for event in [focus, input, rescale].into_iter().flatten() {
             shell.publish((self.to_action)(event));
+        }
+        if self.takes_tab && state.focused && is_tab(event) {
+            shell.capture_event();
         }
     }
 
@@ -198,6 +263,7 @@ pub(crate) fn view<'a, E, A, T>(
     view_size: Size<u32>,
     scale: f32,
     scale_observer: &Arc<AtomicU32>,
+    focus: &'a Focus,
     to_action: impl Fn(ViewEvent) -> A + 'a,
 ) -> Element<'a, A, T>
 where
@@ -210,6 +276,8 @@ where
         view_size,
         scale,
         scale_observer: Arc::clone(scale_observer),
+        focus,
+        takes_tab: engine.takes_tab(),
         cursor: engine.get_cursor(id),
         to_action,
     };
@@ -243,14 +311,14 @@ trait Frame<Renderer> {
 }
 
 /// One type for every kind of frame, so the state survives when a view changes its kind.
-struct ViewWidget<F, D> {
-    input: Input<F>,
+struct ViewWidget<'a, F, D> {
+    input: Input<'a, F>,
     frame: D,
 }
 
-impl<F, D> Meta for ViewWidget<F, D> {}
+impl<F, D> Meta for ViewWidget<'_, F, D> {}
 
-impl<A, F, D, Theme, Renderer> Widget<A, Theme, Renderer> for ViewWidget<F, D>
+impl<A, F, D, Theme, Renderer> Widget<A, Theme, Renderer> for ViewWidget<'_, F, D>
 where
     F: Fn(ViewEvent) -> A,
     D: Frame<Renderer>,
@@ -283,6 +351,18 @@ where
         viewport: &Rectangle,
     ) {
         self.frame.draw(renderer, layout, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let state = tree.state.downcast_mut::<InputState>();
+        operation.focusable(None, layout.bounds(), state);
     }
 
     fn update(

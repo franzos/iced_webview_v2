@@ -35,6 +35,52 @@ pub(crate) type MakeImageAction<A> = fn(ViewId, String, Result<Vec<u8>, String>,
 /// The app's mapper from actions to its own messages, set with `on_action`.
 pub(crate) type Mapper<A, Message> = Arc<dyn Fn(A) -> Message + Send + Sync>;
 
+/// Which view has the keyboard focus. At most one does.
+#[derive(Default)]
+pub(crate) struct Focus {
+    pub(super) view: Option<ViewId>,
+    /// The widget that shows the focused view holds a clone.
+    claim: Arc<()>,
+}
+
+impl Focus {
+    pub(crate) fn claim(&self) -> Arc<()> {
+        Arc::clone(&self.claim)
+    }
+
+    /// The focused view, if no widget shows it anymore.
+    pub(crate) fn abandoned(&self) -> Option<ViewId> {
+        self.view.filter(|_| Arc::strong_count(&self.claim) == 1)
+    }
+
+    pub(crate) fn set<E: Engine>(&mut self, engine: &mut E, id: ViewId, focused: bool) {
+        if focused == (self.view == Some(id)) {
+            return;
+        }
+        if focused {
+            if let Some(previous) = self.view.replace(id) {
+                engine.set_focus(previous, false);
+            }
+        } else {
+            self.view = None;
+        }
+        engine.set_focus(id, focused);
+    }
+
+    /// Give the focus to another view if there is one to give.
+    pub(crate) fn move_to<E: Engine>(&mut self, engine: &mut E, id: ViewId) {
+        if self.view.is_some() {
+            self.set(engine, id, true);
+        }
+    }
+
+    pub(crate) fn release_abandoned<E: Engine>(&mut self, engine: &mut E) {
+        if let Some(id) = self.abandoned() {
+            self.set(engine, id, false);
+        }
+    }
+}
+
 /// What a view is loading. Exists from creating the view until it's closed.
 #[cfg_attr(not(any(feature = "litehtml", feature = "blitz")), allow(dead_code))]
 pub(crate) struct Load {
@@ -214,6 +260,8 @@ where
         }
         page => {
             let id = engine.new_view(size, Some(page));
+            // Views in Servo and CEF start with the focus.
+            engine.set_focus(id, false);
             loads.insert(id, Load::new(0, engine.prefetches_css()));
             (id, Task::none())
         }
