@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 
 use iced::wgpu;
 use iced::widget::shader;
@@ -22,7 +21,6 @@ pub struct WebViewPrimitive {
     pub(crate) pixels: FramePixels,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) scale_observer: Arc<AtomicU32>,
     /// The view's width in the pixels of the frame, without the rounding.
     pub(crate) frame_width: f32,
     /// Where the view starts in the window. `prepare` learns it, `draw` needs it.
@@ -249,10 +247,7 @@ impl shader::Primitive for WebViewPrimitive {
         bounds: &Rectangle,
         viewport: &shader::Viewport,
     ) {
-        let scale = viewport.scale_factor();
-        self.scale_observer
-            .store(scale.to_bits(), Ordering::Relaxed);
-        let origin = pack_origin(*bounds, scale, self.frame_width);
+        let origin = pack_origin(*bounds, viewport.scale_factor(), self.frame_width);
         self.origin.store(origin, Ordering::Relaxed);
 
         #[cfg(feature = "blitz")]

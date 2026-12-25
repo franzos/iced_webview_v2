@@ -1,4 +1,7 @@
 use super::*;
+use crate::webview::common;
+use iced::advanced::shell;
+use std::time::Instant;
 
 const VIEW: ViewId = 7;
 const BOUNDS: Rectangle = Rectangle {
@@ -103,14 +106,12 @@ fn resize_does_not_swallow_input() {
 #[test]
 fn replaced_webview_is_resized_and_rescaled() {
     let mut state = InputState::default();
-    let observer = AtomicU32::new(2f32.to_bits());
     for id in [VIEW, VIEW + 1] {
         assert_eq!(state.draw(id, SIZE, OTHER), Some(ViewEvent::Resize(SIZE)));
         assert_eq!(state.draw(id, SIZE, OTHER), None);
-        let scale = state.update_scale(&redraw(), id, 1.0, &observer);
+        let scale = state.update_scale(id, 1.0, 2.0);
         assert_eq!(scale, Some(ViewEvent::Scale(2.0)));
-        let scale = state.update_scale(&redraw(), id, 1.0, &observer);
-        assert_eq!(scale, None);
+        assert_eq!(state.update_scale(id, 1.0, 2.0), None);
     }
 }
 
@@ -193,56 +194,19 @@ fn modifiers_need_no_focus() {
 }
 
 #[test]
-fn scale_follows_the_window() {
+fn scale_is_sent_once() {
     let mut state = InputState::default();
-    let observer = AtomicU32::new(1f32.to_bits());
-    assert_eq!(state.update_scale(&redraw(), VIEW, 1.0, &observer), None);
-
-    let rescaled = Event::Window(window::Event::Rescaled(2.0));
-    let sent = state.update_scale(&rescaled, VIEW, 1.0, &observer);
-    assert_eq!(sent, Some(ViewEvent::Scale(2.0)));
-    // The scale observed before must not undo it.
-    assert_eq!(state.update_scale(&redraw(), VIEW, 2.0, &observer), None);
-
-    // The app has a scale factor of its own, which only shows after drawing.
-    assert!(state.wants_redraw(&redraw(), VIEW, &observer));
-    observer.store(3f32.to_bits(), Ordering::Relaxed);
-    let sent = state.update_scale(&redraw(), VIEW, 2.0, &observer);
-    assert_eq!(sent, Some(ViewEvent::Scale(3.0)));
-    let sent = state.update_scale(&redraw(), VIEW, 2.0, &observer);
-    assert_eq!(sent, None, "the app ignores it");
-    assert_eq!(state.update_scale(&redraw(), VIEW, 3.0, &observer), None);
-}
-
-#[test]
-fn scale_recovers_if_the_window_reports_it_after_drawing() {
-    // The app's own factor is 2, and the window goes from 1 to 2.
-    let mut state = InputState::default();
-    let observer = AtomicU32::new(4f32.to_bits());
-    let sent = state.update_scale(&redraw(), VIEW, 2.0, &observer);
-    assert_eq!(sent, Some(ViewEvent::Scale(4.0)));
-    let rescaled = Event::Window(window::Event::Rescaled(2.0));
-    let sent = state.update_scale(&rescaled, VIEW, 4.0, &observer);
-    assert_eq!(sent, Some(ViewEvent::Scale(2.0)));
-    observer.store(4f32.to_bits(), Ordering::Relaxed);
-    let sent = state.update_scale(&redraw(), VIEW, 2.0, &observer);
-    assert_eq!(sent, Some(ViewEvent::Scale(4.0)));
-}
-
-#[test]
-fn unknown_scale_asks_for_one_frame() {
-    let mut state = InputState::default();
-    let observer = AtomicU32::new(0);
-    let frame = redraw();
-    assert!(state.wants_redraw(&frame, VIEW, &observer));
-    assert!(state.wants_redraw(&frame, VIEW, &observer), "same frame");
-    let next = Event::Window(window::Event::RedrawRequested(
-        Instant::now() + std::time::Duration::from_millis(16),
-    ));
-    assert!(!state.wants_redraw(&next, VIEW, &observer));
-    assert!(state.wants_redraw(&next, VIEW + 1, &observer));
-    observer.store(1f32.to_bits(), Ordering::Relaxed);
-    assert!(!state.wants_redraw(&redraw(), VIEW + 2, &observer));
+    let sent = |scale| Some(ViewEvent::Scale(scale));
+    assert_eq!(state.update_scale(VIEW, 1.0, 1.0), None);
+    assert_eq!(state.update_scale(VIEW, 1.0, 2.0), sent(2.0));
+    assert_eq!(
+        state.update_scale(VIEW, 1.0, 2.0),
+        None,
+        "the app ignores it"
+    );
+    assert_eq!(state.update_scale(VIEW, 2.0, 2.0), None);
+    assert_eq!(state.update_scale(VIEW, 2.0, 1.0), sent(1.0));
+    assert_eq!(state.update_scale(VIEW, 1.0, 2.0), sent(2.0));
 }
 
 #[test]
@@ -324,15 +288,46 @@ fn wheel_only_inside() {
     assert_eq!(state.send(wheel(), at(10.0, 60.0)), None);
 }
 
-fn input() -> Input<fn(ViewEvent)> {
+fn input() -> Input<fn(ViewEvent) -> ViewEvent> {
     Input {
         id: VIEW,
         view_size: SIZE,
         scale: 1.0,
         scale_observer: Arc::new(AtomicU32::new(0)),
         cursor: Interaction::Text,
-        to_action: |_| (),
+        to_action: |event| event,
     }
+}
+
+/// What the widget publishes for an event, and whether it asks for a frame.
+fn publish(
+    input: &Input<impl Fn(ViewEvent) -> ViewEvent>,
+    event: &Event,
+) -> (Vec<ViewEvent>, bool) {
+    let mut bus = shell::Bus::new();
+    let mut shell = Shell::new(&window::Headless, shell::Waker::noop(), &mut bus);
+    let state = &mut InputState::default();
+    input.update(state, event, BOUNDS, NOWHERE, Some(2.0), &mut shell);
+    let frame = shell.redraw_request() == window::RedrawRequest::NextFrame;
+    (bus.into_iter().collect(), frame)
+}
+
+#[test]
+fn new_size_and_scale_are_sent_together() {
+    let input = Input {
+        view_size: OTHER,
+        ..input()
+    };
+    let (sent, frame) = publish(&input, &redraw());
+    assert_eq!(sent, [ViewEvent::Resize(SIZE), ViewEvent::Scale(2.0)]);
+    assert!(!frame);
+    assert_eq!(common::detected_scale(&input.scale_observer, 1.0), 2.0);
+}
+
+#[test]
+fn new_window_scale_asks_for_a_frame() {
+    let rescaled = Event::Window(window::Event::Rescaled(2.0));
+    assert_eq!(publish(&input(), &rescaled), (vec![], true));
 }
 
 #[test]
@@ -346,16 +341,43 @@ fn cursor_shape_only_over_the_view() {
 #[test]
 fn state_outlives_the_widget() {
     let image = ImageInfo::blank(1, 1);
-    let widget = || -> Element<'_, ()> {
-        iced::Widget::boxed(ImageWidget {
-            input: input(),
+    let widget = || -> Element<'_, ViewEvent> {
+        let frame = ImageFrame {
             image: &image,
+            scale: 1.0,
             selection_rects: &[],
             scroll_y: 0.0,
+        };
+        iced::Widget::boxed(ViewWidget {
+            input: input(),
+            frame,
         })
     };
     let mut tree = Tree::new(&widget());
     tree.state.downcast_mut::<InputState>().focused = true;
     tree.diff(&mut widget());
+    assert!(tree.state.downcast_ref::<InputState>().focused);
+}
+
+/// A page without a height is shown by a shader, and one with a height as an image.
+#[cfg(all(
+    feature = "litehtml",
+    any(feature = "servo", feature = "cef", feature = "blitz")
+))]
+#[test]
+fn state_survives_the_first_page() {
+    fn show(engine: &crate::Litehtml, id: ViewId) -> Element<'_, ViewEvent> {
+        view(engine, id, SIZE, 1.0, &Arc::default(), |event| event)
+    }
+    let mut engine = crate::Litehtml::default();
+    let id = engine.new_view(SIZE, None);
+    assert_eq!(engine.get_content_height(id), 0.0);
+    let mut tree = Tree::new(&show(&engine, id));
+    tree.state.downcast_mut::<InputState>().focused = true;
+
+    engine.goto(id, crate::PageType::Html("<p>page".to_string()));
+    engine.request_render(id);
+    assert!(engine.get_content_height(id) > 0.0);
+    tree.diff(&mut show(&engine, id));
     assert!(tree.state.downcast_ref::<InputState>().focused);
 }

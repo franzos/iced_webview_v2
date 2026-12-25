@@ -1,13 +1,11 @@
-//! The widgets behind the `view()` functions of the basic and advanced webviews.
+//! The widget behind the `view()` functions of the basic and advanced webviews.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use iced::advanced::widget::{tree, Meta, Tree};
 use iced::advanced::{image, layout, renderer, Layout, Shell, Widget};
 use iced::mouse::{self, Interaction};
-use iced::widget::Action;
 use iced::{keyboard, window, Color, Element, Event, Length, Point, Rectangle, Size};
 
 use crate::engines::Engine;
@@ -41,10 +39,8 @@ pub(crate) struct InputState {
     /// The view, wanted size and view size last sent. Two views of different sizes would
     /// otherwise resize each other forever.
     resize_sent: Option<(ViewId, Size<u32>, Size<u32>)>,
-    /// The same for the scale, as bits: two windows can show views of one webview.
-    scale_sent: Option<(ViewId, u32, u32)>,
-    /// The frame in which another one was requested to learn the scale.
-    redraw_asked: Option<(ViewId, Instant)>,
+    /// The same for the scale: two windows can show views of one webview.
+    scale_sent: Option<(ViewId, f32, f32)>,
 }
 
 impl InputState {
@@ -132,56 +128,18 @@ impl InputState {
         Some(ViewEvent::Mouse(event, point))
     }
 
-    /// Compare the scale of the view with the one of the window, which `observer` holds.
-    pub(crate) fn update_scale(
-        &mut self,
-        event: &Event,
-        id: ViewId,
-        scale: f32,
-        observer: &AtomicU32,
-    ) -> Option<ViewEvent> {
-        match event {
-            // Without the scale factor of the app. The next frame knows the exact value.
-            Event::Window(window::Event::Rescaled(window_scale)) => {
-                observer.store(0, Ordering::Relaxed);
-                self.redraw_asked = None;
-                self.scale_sent = None;
-                (*window_scale != scale).then_some(ViewEvent::Scale(*window_scale))
-            }
-            Event::Window(window::Event::RedrawRequested(_)) => {
-                let observed = observer.load(Ordering::Relaxed);
-                let rescale = Some((id, observed, scale.to_bits()));
-                if observed == 0 || observed == scale.to_bits() || self.scale_sent == rescale {
-                    return None;
-                }
-                self.scale_sent = rescale;
-                Some(ViewEvent::Scale(f32::from_bits(observed)))
-            }
-            _ => None,
+    /// Compare the scale of the view with the one of the window.
+    fn update_scale(&mut self, id: ViewId, scale: f32, window_scale: f32) -> Option<ViewEvent> {
+        let rescale = Some((id, window_scale, scale));
+        if window_scale == scale || self.scale_sent == rescale {
+            return None;
         }
-    }
-
-    /// Whether another frame is needed to compare the scale. The shader pipeline only learns it
-    /// while drawing. Asks for a single one, because a renderer without shaders never draws it.
-    fn wants_redraw(&mut self, event: &Event, id: ViewId, observer: &AtomicU32) -> bool {
-        let Event::Window(window::Event::RedrawRequested(now)) = event else {
-            return false;
-        };
-        if observer.load(Ordering::Relaxed) != 0 {
-            return false;
-        }
-        // iced repeats the event within a frame and only keeps the last answer.
-        match self.redraw_asked {
-            Some((asked, at)) if asked == id => at == *now,
-            _ => {
-                self.redraw_asked = Some((id, *now));
-                true
-            }
-        }
+        self.scale_sent = rescale;
+        Some(ViewEvent::Scale(window_scale))
     }
 }
 
-/// The part both widgets share.
+/// The part that doesn't depend on the kind of frame.
 struct Input<F> {
     id: ViewId,
     view_size: Size<u32>,
@@ -192,25 +150,37 @@ struct Input<F> {
 }
 
 impl<F> Input<F> {
+    /// Publish everything the webview has to know. `window_scale` includes the app's own factor.
     fn update<A>(
         &self,
         state: &mut InputState,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> Option<Action<A>>
-    where
+        window_scale: Option<f32>,
+        shell: &mut Shell<'_, A>,
+    ) where
         F: Fn(ViewEvent) -> A,
     {
-        let result = state
-            .update(event, bounds, cursor, self.id, self.view_size)
-            .or_else(|| state.update_scale(event, self.id, self.scale, &self.scale_observer));
-        if let Some(result) = result {
-            return Some(Action::publish((self.to_action)(result)));
+        let input = state.update(event, bounds, cursor, self.id, self.view_size);
+        let rescale = match event {
+            Event::Window(window::Event::RedrawRequested(_)) => {
+                window_scale.and_then(|window_scale| {
+                    self.scale_observer
+                        .store(window_scale.to_bits(), Ordering::Relaxed);
+                    state.update_scale(self.id, self.scale, window_scale)
+                })
+            }
+            // The renderer learns the scale in the next frame, which iced only draws for a new size.
+            Event::Window(window::Event::Rescaled(_)) => {
+                shell.request_redraw();
+                None
+            }
+            _ => None,
+        };
+        for event in input.into_iter().chain(rescale) {
+            shell.publish((self.to_action)(event));
         }
-        state
-            .wants_redraw(event, self.id, &self.scale_observer)
-            .then(Action::request_redraw)
     }
 
     fn mouse_interaction(&self, bounds: Rectangle, cursor: mouse::Cursor) -> Interaction {
@@ -248,37 +218,43 @@ where
     // Writing it to a texture spares iced's image cache a new entry per frame.
     #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
     if engine.get_content_height(id) <= 0.0 {
-        let shader = shader::Shader::new(ShaderProgram {
-            input,
+        let frame = ShaderFrame {
+            id,
             image: engine.get_view(id),
+            scale,
             #[cfg(feature = "blitz")]
             gpu_frame: engine.gpu_frame(id),
-        });
-        return iced::Widget::boxed(shader.width(Length::Fill).height(Length::Fill));
+        };
+        return iced::Widget::boxed(ViewWidget { input, frame });
     }
 
-    iced::Widget::boxed(ImageWidget {
-        input,
+    let frame = ImageFrame {
         image: engine.get_view(id),
+        scale,
         selection_rects: engine.get_selection_rects(id),
         scroll_y: engine.get_scroll_y(id),
-    })
+    };
+    iced::Widget::boxed(ViewWidget { input, frame })
 }
 
-/// Shows an image of the whole page, moved by the scroll offset.
-struct ImageWidget<'a, F> {
+/// How the content of a view is drawn.
+trait Frame<Renderer> {
+    fn draw(&self, renderer: &mut Renderer, layout: Layout, viewport: &Rectangle);
+}
+
+/// One type for every kind of frame, so the state survives when a view changes its kind.
+struct ViewWidget<F, D> {
     input: Input<F>,
-    image: &'a ImageInfo,
-    selection_rects: &'a [[f32; 4]],
-    scroll_y: f32,
+    frame: D,
 }
 
-impl<F> Meta for ImageWidget<'_, F> {}
+impl<F, D> Meta for ViewWidget<F, D> {}
 
-impl<A, F, Theme, Renderer> Widget<A, Theme, Renderer> for ImageWidget<'_, F>
+impl<A, F, D, Theme, Renderer> Widget<A, Theme, Renderer> for ViewWidget<F, D>
 where
     F: Fn(ViewEvent) -> A,
-    Renderer: iced::advanced::Renderer + image::Renderer<Handle = image::Handle>,
+    D: Frame<Renderer>,
+    Renderer: iced::advanced::Renderer,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<InputState>()
@@ -306,6 +282,51 @@ where
         _cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        self.frame.draw(renderer, layout, viewport);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        shell: &mut Shell<'_, A>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<InputState>();
+        let window_scale = renderer.scale().map(renderer::Scale::total);
+        self.input
+            .update(state, event, layout.bounds(), cursor, window_scale, shell);
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &Tree,
+        layout: Layout,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> Interaction {
+        self.input.mouse_interaction(layout.bounds(), cursor)
+    }
+}
+
+/// Shows an image of the whole page, moved by the scroll offset.
+struct ImageFrame<'a> {
+    image: &'a ImageInfo,
+    /// The scale the image was drawn at.
+    scale: f32,
+    selection_rects: &'a [[f32; 4]],
+    scroll_y: f32,
+}
+
+impl<Renderer> Frame<Renderer> for ImageFrame<'_>
+where
+    Renderer: iced::advanced::Renderer + image::Renderer<Handle = image::Handle>,
+{
+    fn draw(&self, renderer: &mut Renderer, layout: Layout, viewport: &Rectangle) {
         let bounds = layout.bounds();
         let fill = |renderer: &mut Renderer, bounds, color: Color| {
             let quad = renderer::Quad {
@@ -322,8 +343,8 @@ where
             let image_bounds = Rectangle {
                 x: bounds.x,
                 y: bounds.y - self.scroll_y,
-                width: self.image.image_width() as f32 / self.input.scale,
-                height: self.image.image_height() as f32 / self.input.scale,
+                width: self.image.image_width() as f32 / self.scale,
+                height: self.image.image_height() as f32 / self.scale,
             };
             renderer.draw_image(
                 image::Image::new(self.image.as_handle())
@@ -348,95 +369,54 @@ where
             });
         }
     }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: Layout,
-        cursor: mouse::Cursor,
-        renderer: &Renderer,
-        shell: &mut Shell<'_, A>,
-        _viewport: &Rectangle,
-    ) {
-        if let Event::Window(window::Event::RedrawRequested(_)) = event {
-            if let Some(scale) = renderer.scale() {
-                let scale = scale.total().to_bits();
-                self.input.scale_observer.store(scale, Ordering::Relaxed);
-            }
-        }
-        let state = tree.state.downcast_mut::<InputState>();
-        if let Some(action) = self.input.update(state, event, layout.bounds(), cursor) {
-            let (message, redraw_request, _) = action.into_inner();
-            shell.request_redraw_at(redraw_request);
-            if let Some(message) = message {
-                shell.publish(message);
-            }
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _tree: &Tree,
-        layout: Layout,
-        cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-        _renderer: &Renderer,
-    ) -> Interaction {
-        self.input.mouse_interaction(layout.bounds(), cursor)
-    }
 }
 
 /// Shows a frame of the view's size through a texture of its own.
 #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-struct ShaderProgram<'a, F> {
-    input: Input<F>,
+struct ShaderFrame<'a> {
+    id: ViewId,
     image: &'a ImageInfo,
+    /// The scale the frame was drawn at.
+    scale: f32,
     #[cfg(feature = "blitz")]
     gpu_frame: Option<crate::engines::GpuFrameHandle>,
 }
 
 #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
-impl<A, F: Fn(ViewEvent) -> A> shader::Program<A> for ShaderProgram<'_, F> {
-    type State = InputState;
+impl Frame<iced::Renderer> for ShaderFrame<'_> {
+    fn draw(&self, renderer: &mut iced::Renderer, layout: Layout, viewport: &Rectangle) {
+        // iced doesn't export the renderer's trait for primitives, only this widget.
+        let shader = shader::Shader::new(self);
+        let tree = Tree::new::<(), (), iced::Renderer>(&shader);
+        Widget::<(), (), iced::Renderer>::draw(
+            &shader,
+            &tree,
+            renderer,
+            &(),
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            viewport,
+        );
+    }
+}
+
+#[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
+impl shader::Program<()> for ShaderFrame<'_> {
+    type State = ();
     type Primitive = WebViewPrimitive;
 
-    fn update(
-        &self,
-        state: &mut InputState,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<Action<A>> {
-        self.input.update(state, event, bounds, cursor)
-    }
-
-    fn draw(
-        &self,
-        _state: &InputState,
-        _cursor: mouse::Cursor,
-        bounds: Rectangle,
-    ) -> WebViewPrimitive {
+    fn draw(&self, _state: &(), _cursor: mouse::Cursor, bounds: Rectangle) -> WebViewPrimitive {
         WebViewPrimitive {
-            id: self.input.id,
+            id: self.id,
             pixels: self.image.pixels(),
             width: self.image.image_width(),
             height: self.image.image_height(),
-            scale_observer: Arc::clone(&self.input.scale_observer),
-            frame_width: bounds.width * self.input.scale,
+            frame_width: bounds.width * self.scale,
             origin: AtomicU32::new(0),
             #[cfg(feature = "blitz")]
             gpu_frame: self.gpu_frame.clone(),
         }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &InputState,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Interaction {
-        self.input.mouse_interaction(bounds, cursor)
     }
 }
 
