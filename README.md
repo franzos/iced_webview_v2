@@ -23,7 +23,7 @@ A library to embed web views in iced applications, with a choice of four engines
 | 0.14                             | `main`, 0.0.9 to 0.1.x   |
 | 0.13                             | 0.0.5                    |
 
-The `next` branch uses litehtml 0.2.7, Blitz `0.3.0-beta.7`, Servo 0.9 and CEF 156. All four build together. It isn't on crates.io, because iced `master` is a git dependency.
+The `next` branch uses litehtml 0.2.8, Blitz `0.3.0-beta.7`, Servo 0.9 and CEF 156. All four build together. It isn't on crates.io, because iced `master` is a git dependency.
 
 ## Usage
 
@@ -144,7 +144,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 
 - `set_remote_content(false)` keeps a page from loading images, stylesheets, fonts and frames, so a mail can't report that it was opened. It returns whether the engine enforces it: litehtml, Blitz and Servo do, CEF doesn't. The page itself and links the user follows still load.
 - Pages can make the app request any http(s) address, including `localhost` and private networks (SSRF).
-- `PageType::Html` has no size limit. Set your own, for example 1 or 2 MB. With litehtml, a page made of many elements and many CSS selectors can still block the app for a minute at that size.
+- `PageType::Html` has no size limit. Set your own, for example 1 or 2 MB. With litehtml, a page made of many elements and many CSS selectors can still block the app for 10 seconds at that size.
 - litehtml and Blitz limit what they load and draw. Servo and CEF don't:
 
 | | litehtml | Blitz |

@@ -47,7 +47,7 @@ docs_only = []
 [dependencies]
 # Pinned to iced `master`, which shares wgpu 30 with Vello, so Blitz renders on iced's device.
 iced = { git = "https://github.com/iced-rs/iced", rev = "1778a675d3183f40c2e7cc2ab3234fe03cdba734", features = ["advanced", "image", "tokio", "wgpu"] }
-litehtml = { version = "0.2.7", features = ["pixbuf", "html"], optional = true }
+litehtml = { version = "0.2.8", features = ["pixbuf", "html"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 encoding_rs = { version = "0.8", optional = true }
 percent-encoding = { version = "2.3", optional = true }

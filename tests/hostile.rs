@@ -106,6 +106,18 @@ const CASES: &[Case] = &[
             assert_peak(750);
         },
     },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml selectors",
+        fixed: true,
+        run: || assert_hovers(&"x,".repeat(250_000)),
+    },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml nth-child",
+        fixed: true,
+        run: || assert_hovers("p:nth-child(2n+1),"),
+    },
     // Without a base URL, neither resource has an address.
     #[cfg(feature = "blitz")]
     Case {
@@ -1157,6 +1169,20 @@ fn render<E: Engine + Default>(html: &str, scale: f32) -> (E, ViewId) {
     engine.update();
     engine.render();
     (engine, id)
+}
+
+/// Loads 500 KB of `<p>` with these selectors, each followed by a comma, and moves the mouse.
+#[cfg(feature = "litehtml")]
+fn assert_hovers(selectors: &str) {
+    let rule = format!("<style>{selectors}p:hover{{color:red}}</style>");
+    let html = rule + &"<p>".repeat(166_000) + "x";
+    let (mut engine, id) = render::<iced_webview::Litehtml>(&html, 1.0);
+    assert_height(engine.get_content_height(id), 10.0, 32_768.0);
+    for y in [25.0, 500.0, 25.0] {
+        let position = iced::Point::new(9.0, y);
+        let moved = iced::mouse::Event::CursorMoved { position };
+        engine.handle_mouse_event(id, position, moved);
+    }
 }
 
 fn assert_height(height: f32, min: f32, max: f32) {
