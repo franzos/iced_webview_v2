@@ -484,6 +484,7 @@ on_both! {
     url_and_title_without_callbacks
     link_goes_through_the_mapper
     link_without_a_mapper_is_followed
+    link_found_on_a_tick
     link_on_the_same_page_scrolls
     fragment_is_scrolled_to
     without_a_mapper_images_are_dropped
@@ -771,6 +772,61 @@ fn link_without_a_mapper_is_followed<W: Webview>() {
         input(&mut webview, id);
         assert_eq!(webview.view(id).url, B);
     }
+}
+
+/// Servo and CEF report links to a new window this way.
+fn link_found_on_a_tick<W: Webview>() {
+    for mapped in [true, false] {
+        let log = Log::default();
+        let mut webview = W::new();
+        if mapped {
+            webview = webview.with_mapper(&log);
+        }
+        webview.engine().native_urls = true;
+        let id = webview.create(PageType::Url(A.into()));
+        for link in ["file:///etc/passwd", "javascript:x", "data:,x", "/x", ""] {
+            webview.view(id).clicked = Some(link.into());
+            assert_eq!(webview.tick().units(), 0, "{link}");
+        }
+        assert_eq!(webview.view(id).url, A);
+        // The first one is on the page that is shown.
+        for link in ["https://a.example/#part", B] {
+            webview.view(id).clicked = Some(link.into());
+            let _ = webview.tick();
+            let _ = webview.tick();
+            if mapped {
+                assert_eq!(log.lock().unwrap()[..], [format!("go to {link}")]);
+                assert_eq!(webview.view(id).url, A);
+                log.lock().unwrap().clear();
+            } else {
+                assert_eq!(webview.view(id).url, link);
+            }
+        }
+    }
+}
+
+#[test]
+fn link_of_a_background_view() {
+    let log = Log::default();
+    let mut webview = Basic::new().with_mapper(&log);
+    webview.engine().native_urls = true;
+    let first = webview.create(PageType::Url(A.into()));
+    let second = webview.create(PageType::Url(A.into()));
+    webview.engine().view(first).clicked = Some(B.into());
+    let _ = webview.tick();
+    webview.show(first);
+    let _ = webview.tick();
+    assert!(log.lock().unwrap().is_empty());
+
+    // In `advanced`, the action tells which view it's about.
+    let mut webview = Advanced::new();
+    webview.engine().native_urls = true;
+    for _ in [first, second] {
+        webview.create(PageType::Url(A.into()));
+    }
+    webview.engine().view(first).clicked = Some(B.into());
+    let _ = webview.update(advanced::Action::Update(second));
+    assert_eq!(webview.engine().view(first).url, B);
 }
 
 fn link_on_the_same_page_scrolls<W: Webview>() {

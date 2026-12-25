@@ -247,8 +247,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     /// remote images.
     ///
     /// With both, a clicked http(s) link arrives here as [`Action::GoToUrl`]. Pass it to `update`
-    /// to follow it. Links with other schemes, such as `mailto:`, do nothing. Servo and CEF follow
-    /// links on their own.
+    /// to follow it. Links with other schemes, such as `mailto:`, do nothing.
+    ///
+    /// Servo and CEF follow links on their own, except for links to a new window
+    /// (`target=_blank`, `window.open()`). Those arrive here too if the user clicked or pressed
+    /// Enter in the last two seconds, at most one per click. Without this mapper, they open in the
+    /// same view.
     pub fn on_action(mut self, mapper: impl Fn(Action) -> Message + Send + Sync + 'static) -> Self {
         self.action_mapper = Some(Arc::new(mapper));
         self
@@ -476,7 +480,13 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Action::Update => {
                 self.engine.update();
 
-                if let Some(view_id) = self.get_current_view_id() {
+                let current = self.get_current_view_id();
+                for &view_id in self.view_ids.iter().filter(|&&id| Some(id) != current) {
+                    // It would be followed once the view is shown again.
+                    self.engine.take_anchor_click(view_id);
+                }
+                if let Some(view_id) = current {
+                    tasks.push(self.follow_link(view_id));
                     self.engine.request_render(view_id);
                 }
 

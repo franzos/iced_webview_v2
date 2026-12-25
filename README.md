@@ -136,7 +136,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 ### Input
 
 - **Focus** - a click in the view gives it the keyboard. A click elsewhere takes it away, and so does `operation::focus` for another widget. The view has no id, but `focus_next` and `focus_previous` reach it. In Blitz, Servo and CEF, Tab then stays inside the page. litehtml only knows Ctrl+C / Cmd+C, which copies, and Tab leaves the view.
-- **Links** - with litehtml and Blitz, a clicked http(s) link arrives in `on_action` as `Action::GoToUrl`. Pass it to `update` to follow it, or handle it yourself. Servo and CEF follow links on their own.
+- **Links** - with litehtml and Blitz, a clicked http(s) link arrives in `on_action` as `Action::GoToUrl`. Pass it to `update` to follow it, or handle it yourself. Servo and CEF follow links on their own, except for links to a new window (`target=_blank`, a middle click, `window.open()`), which arrive in `on_action` too. Without `on_action`, those open in the same view.
 - **Copying** - with litehtml and Blitz, `on_copy` gets the selected text and the app puts it on the clipboard. Servo and CEF use the system clipboard on their own.
 
 ### Untrusted HTML
@@ -239,7 +239,7 @@ cargo run --example webview --no-default-features --features blitz
 
 - **No sandbox** - a page that exploits a bug in Servo or SpiderMonkey has the rights of the app.
 - **One per process** - a second `Servo` engine panics.
-- **Popups** - `window.open()` and links with `target=_blank` do nothing.
+- **Popups** - `window.open()` and links with `target=_blank` open no window, `on_action` gets their URL. That takes a click or Enter in the last two seconds, which a script can use too, and one click gives one link at most. A form that uses POST arrives as a plain URL.
 - **Local files** - pages can't load or navigate to `file:` URLs, unless the app opened a `file:` URL itself.
 - **Remote content off** - nothing is loaded over the network but the page itself, and a page can only request another one after a click or Enter in it. Turning it back on starts a new history for a view with its next page or refresh, and `navigator.sendBeacon` stays blocked.
 - **Text selection** - `get_selected_text()` returns `None`, because Servo has no API for it.
@@ -248,7 +248,8 @@ cargo run --example webview --no-default-features --features blitz
 
 - **Sandbox** - Chromium's sandbox is on. It needs unprivileged user namespaces, which also work in the Guix container. Where they are restricted, as on recent Ubuntu, Chromium ends the process instead of returning an error. Pass `Cef::try_new_without_sandbox()` to `WebView::with_engine` there. Without the sandbox, a page that exploits a bug in Chromium has the rights of the app.
 - **One per process** - `Cef::try_new()` returns an error for a second engine.
-- **Popups** - `window.open()` and links with `target=_blank` do nothing. The list of an open `<select>` isn't drawn, but the arrow keys and Enter work.
+- **Popups** - `window.open()` and links with `target=_blank` open no window, `on_action` gets their URL. That takes a click or Enter in the last two seconds that Chromium counts as a user gesture, and one click gives one link at most. A form that uses POST arrives as a plain URL, and `window.open()` without a URL does nothing. Chromium looks up a link's host when the cursor is over it and connects to it when the mouse button goes down, before the app gets the link.
+- **Select lists** - the list of an open `<select>` isn't drawn, but the arrow keys and Enter work.
 - **Non-FHS systems** - on Guix and Nix, run it in an FHS container, so that Chromium's processes find their resources and libraries.
 - **Text selection** - `get_selected_text()` returns `None`.
 
@@ -272,7 +273,7 @@ cargo run --example webview --no-default-features --features blitz
 | **Text input** | Yes | No | Yes | Yes |
 | **Copy** | `on_copy` | `on_copy` | System clipboard | System clipboard |
 | **Paste** | No | No | Yes | Yes |
-| **Link clicks** | `on_action` | `on_action` | Followed by the engine | Followed by the engine |
+| **Link clicks** | `on_action` | `on_action` | Followed by the engine, `_blank` in `on_action` | Followed by the engine, `_blank` in `on_action` |
 | **History** | No | No | Yes | Yes |
 | **Remote content switch** | Yes | Yes | Yes | No |
 | **`subscription()`** | Yes | Yes | Basic only | No |

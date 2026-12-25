@@ -69,7 +69,8 @@
 //!   the page itself and the links a user follows.
 //! - With litehtml and Blitz, a clicked link arrives in [`WebView::on_action`] as
 //!   [`Action::GoToUrl`], before anything is requested. Check or refuse it there. Servo and CEF
-//!   follow links on their own, and [`WebView::on_url_change`] reports them afterwards.
+//!   only do this for links to a new window. CEF looks up the host and connects to it before that.
+//!   Both follow other links on their own, and [`WebView::on_url_change`] reports them afterwards.
 //! - Servo and CEF run scripts. Servo has no sandbox.
 //!
 //! litehtml and Blitz refuse pages over 2 MB, stylesheets over 1 MB and images over 10 MB, and give

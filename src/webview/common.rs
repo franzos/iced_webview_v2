@@ -226,9 +226,13 @@ pub(crate) fn is_copy(event: &keyboard::Event) -> bool {
 }
 
 /// Take the link clicked in a view. Scrolls to it if it's on the same page, otherwise
-/// returns where it leads.
+/// returns where it leads. Engines with URL support only report links to a new window.
 pub(crate) fn take_link<E: Engine>(engine: &mut E, view_id: ViewId) -> Option<Url> {
     let href = engine.take_anchor_click(view_id)?;
+    if engine.handles_urls() {
+        let url = Url::parse(&href).ok()?;
+        return matches!(url.scheme(), "http" | "https").then_some(url);
+    }
     match resolve_anchor_click(&href, &engine.get_url(view_id))? {
         AnchorTarget::Fragment(fragment) => {
             engine.scroll_to_fragment(view_id, &fragment);

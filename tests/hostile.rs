@@ -361,6 +361,12 @@ const CASES: &[Case] = &[
         fixed: true,
         run: servo_focus,
     },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo links",
+        fixed: true,
+        run: servo_links,
+    },
 ];
 
 /// Reads neither the network, while remote content is off, nor local files.
@@ -447,13 +453,7 @@ fn servo_requests() {
     let after = Instant::now() + Duration::from_millis(300);
     wait(&mut engine, &|_| Instant::now() > after);
     engine.set_remote_content(true);
-    let (point, button) = (iced::Point::new(50.0, 50.0), iced::mouse::Button::Left);
-    for event in [
-        iced::mouse::Event::ButtonPressed(button),
-        iced::mouse::Event::ButtonReleased(button),
-    ] {
-        engine.handle_mouse_event(id, point, event);
-    }
+    click(&mut engine, id);
     wait(&mut engine, &|_| count("POST /form") == 1);
     assert_eq!(requests.lock().unwrap().len(), 2);
 
@@ -467,6 +467,147 @@ fn servo_requests() {
         engine.get_url(id).ends_with("/refresh")
     });
     assert_eq!(count("POST /beacon"), 0);
+}
+
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn click(engine: &mut iced_webview::Servo, id: ViewId) {
+    let press = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
+    engine.handle_mouse_event(id, iced::Point::new(50.0, 50.0), press);
+    release(engine, id);
+}
+
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn release(engine: &mut iced_webview::Servo, id: ViewId) {
+    let release = iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left);
+    engine.handle_mouse_event(id, iced::Point::new(50.0, 50.0), release);
+}
+
+/// A click opens at most one link in a new window, a script on its own none. Nothing is requested.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_links() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let full = "style='position:fixed;left:0;top:0;width:100%;height:100%'";
+    let on_click = |script: &str| format!("<div onclick=\"{script}\" {full}>x</div>");
+    let link = |href: &str| format!("<a target=_blank href='{href}' {full}>x</a>");
+    let expected = format!("{server}/link");
+    let opens = [
+        link(&expected),
+        format!("<a target=_blank rel=opener href='{expected}' {full}>x</a>"),
+        format!(
+            "<form target=_blank method=post action='{expected}'><button {full}>x</button></form>"
+        ),
+        on_click(&format!(
+            "for (let i = 0; i < 9; i++) window.open('{expected}')"
+        )),
+        on_click(&format!(
+            "const w = window.open(''); w.document.write(`<link rel=stylesheet href='{server}/css'>\
+             <img src='{server}/image'><iframe src='{server}/frame'></iframe><script>\
+             fetch('{server}/fetch'); navigator.sendBeacon('{server}/beacon');\
+             window.open('{server}/second')<\\/script>`);\
+             setTimeout(() => w.location = '{expected}', 300)"
+        )),
+    ];
+    let stays = [
+        link("data:text/html,x"),
+        link("file:///etc/hostname"),
+        link("javascript:document.title"),
+        on_click(&format!(
+            "setTimeout(() => window.open('{server}/late'), 2500)"
+        )),
+        // The window opens in time, its link comes too late.
+        on_click(&format!(
+            "setTimeout(() => w = window.open(''), 1500);\
+             setTimeout(() => w.location = '{server}/late', 2500)"
+        )),
+    ];
+    let timer = format!(
+        "<script>window.open('{server}/load');\
+         setInterval(() => window.open('{server}/timer'), 100)</script>"
+    );
+
+    let mut engine = iced_webview::Servo::default();
+    assert!(engine.set_remote_content(false));
+    let start = PageType::Html("<title>start</title>".to_string());
+    let id = engine.new_view(Size::new(400, 300), Some(start));
+    let run = |engine: &mut iced_webview::Servo, time| {
+        let end = Instant::now() + Duration::from_millis(time);
+        let mut links = Vec::new();
+        while Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+            engine.update();
+            engine.render();
+            links.extend(engine.take_anchor_click(id));
+        }
+        links
+    };
+    while engine.get_title(id) != "start" {
+        run(&mut engine, 10);
+    }
+    let mut pages = 0;
+    let mut show = |engine: &mut iced_webview::Servo, page: &str| {
+        pages += 1;
+        let title = format!("page {pages}");
+        let html = format!("<title>{title}</title>{page}");
+        engine.goto(id, PageType::Html(html));
+        while engine.get_title(id) != title {
+            assert_eq!(run(engine, 10), [""; 0]);
+        }
+        assert_eq!(run(engine, 300), [""; 0], "{page}");
+    };
+    for page in &opens {
+        show(&mut engine, page);
+        click(&mut engine, id);
+        let mut links = Vec::new();
+        while links.is_empty() {
+            links = run(&mut engine, 10);
+        }
+        links.extend(run(&mut engine, 700));
+        assert_eq!(links, [expected.as_str()], "{page}");
+    }
+    for page in &stays {
+        show(&mut engine, page);
+        click(&mut engine, id);
+        let time = if page.contains("/late") { 3000 } else { 1000 };
+        assert_eq!(run(&mut engine, time), [""; 0], "{page}");
+    }
+    // The same without updates in between.
+    show(
+        &mut engine,
+        &on_click(&format!(
+            "const w = window.open(''); setTimeout(() => w.location = '{server}/late', 1000)"
+        )),
+    );
+    click(&mut engine, id);
+    assert_eq!(run(&mut engine, 500), [""; 0]);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(run(&mut engine, 500), [""; 0], "late update");
+
+    let navigates = format!("<script>setInterval(() => location = '{server}/go', 100)</script>");
+    for page in [&timer, &navigates, &timer] {
+        show(&mut engine, page);
+        assert_eq!(run(&mut engine, 500), [""; 0], "{page}");
+        // The press went to something above the view.
+        release(&mut engine, id);
+        assert_eq!(run(&mut engine, 500), [""; 0], "release, {page}");
+    }
+    // The last page is still shown, and is loaded again.
+    click(&mut engine, id);
+    engine.refresh(id);
+    assert_eq!(run(&mut engine, 700), [""; 0], "a click before a refresh");
+    for leave in [Engine::refresh, Engine::go_back, Engine::go_forward] {
+        show(&mut engine, &opens[0]);
+        click(&mut engine, id);
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(10));
+            engine.update();
+        }
+        leave(&mut engine, id);
+        assert_eq!(engine.take_anchor_click(id), None, "a link found before");
+    }
+    assert_eq!(engine.get_url(id), "about:blank");
+    assert!(listener.accept().is_err(), "something was requested");
 }
 
 /// The page learns about the focus, which gives it no permission to navigate.

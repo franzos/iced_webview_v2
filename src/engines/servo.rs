@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,17 +9,17 @@ use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 use tokio::sync::Notify;
 
-use super::{Engine, PageType, PixelFormat, ViewId, ViewManager};
+use super::{Engine, PageType, PixelFormat, ViewId, ViewManager, CLICK_TIMEOUT};
 use crate::ImageInfo;
 
 use dpi::PhysicalSize;
 use keyboard_types::{Key, KeyState, NamedKey};
 use servo::{
-    Cursor, InputEvent, KeyboardEvent, MouseButton as ServoMouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest, RenderingContext,
-    Servo as ServoInstance, ServoBuilder, ServoDelegate, SoftwareRenderingContext, WebResourceLoad,
-    WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent,
-    WheelMode,
+    CreateNewWebViewRequest, Cursor, InputEvent, KeyboardEvent, MouseButton as ServoMouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
+    RenderingContext, Servo as ServoInstance, ServoBuilder, ServoDelegate,
+    SoftwareRenderingContext, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
+    WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
 use servo::{
     DeviceIndependentPixel, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, WebViewPoint,
@@ -58,13 +58,12 @@ impl Hash for WakeSubId {
     }
 }
 
-/// How long after a click a page may navigate while remote content is off.
-const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Shared mutable state populated by the `WebViewDelegate` callbacks and
 /// drained each `update()` tick.
 struct DelegateState {
     url: RefCell<Option<Url>>,
+    /// The last URL Servo reported.
+    page: RefCell<Option<Url>>,
     cursor: Cell<Cursor>,
     frame_ready: Cell<bool>,
     /// Whether this `WebView` loads remote content. Once off it stays off: Servo doesn't tell
@@ -72,7 +71,7 @@ struct DelegateState {
     remote: Cell<bool>,
     /// Whether the page is a local file.
     local: Cell<bool>,
-    /// The last click or Enter that hasn't led to a navigation.
+    /// The last click or Enter that hasn't led to a navigation or a new window.
     clicked: Cell<Option<Instant>>,
     /// The page the app loads or refreshes, until Servo requests it.
     requested: RefCell<Option<Url>>,
@@ -80,9 +79,26 @@ struct DelegateState {
     approved: RefCell<Option<Url>>,
     /// Whether the app went back or forward, which can request a page again.
     moved: Cell<bool>,
+    /// The window a script or a `_blank` link opened, and when the click was. Exists until it has a
+    /// link.
+    popup: RefCell<Option<(WebView, Instant)>>,
+    /// Where the window was meant to go.
+    link: RefCell<Option<Url>>,
 }
 
 impl DelegateState {
+    /// When the user clicked or pressed Enter, if that was just now. Uses up the click.
+    fn take_click(&self) -> Option<Instant> {
+        self.clicked.take().filter(|&clicked| is_recent(clicked))
+    }
+
+    /// The app goes to another page, which must not use the click, nor open its link.
+    fn forget_click(&self) {
+        self.clicked.set(None);
+        self.popup.take();
+        self.link.take();
+    }
+
     /// Whether a page may be requested while remote content is off. Uses up the permission.
     fn take_permission(&self, url: &Url) -> bool {
         let take = |allowed: &RefCell<Option<Url>>| {
@@ -94,6 +110,10 @@ impl DelegateState {
         let (requested, approved) = (take(&self.requested), take(&self.approved));
         requested || approved || self.moved.take()
     }
+}
+
+fn is_recent(clicked: Instant) -> bool {
+    clicked.elapsed() <= CLICK_TIMEOUT
 }
 
 /// Without the fragment, and the scheme, which Servo can upgrade to https.
@@ -111,6 +131,12 @@ impl WebViewDelegate for ViewDelegate {
     fn notify_url_changed(&self, _webview: WebView, url: Url) {
         self.state.local.set(url.scheme() == "file");
         self.state.moved.set(false);
+        // Also called for frames, and when a script changes the history.
+        let previous = self.state.page.replace(Some(url.clone()));
+        if !previous.is_some_and(|previous| is_same_page(&previous, &url)) {
+            // Or the next page could use the click that led to it.
+            self.state.clicked.set(None);
+        }
         *self.state.url.borrow_mut() = Some(url);
     }
 
@@ -136,8 +162,7 @@ impl WebViewDelegate for ViewDelegate {
                 {
                     return;
                 }
-                let since = state.clicked.take();
-                if since.is_some_and(|at| at.elapsed() <= NAVIGATION_TIMEOUT) {
+                if state.take_click().is_some() {
                     *state.approved.borrow_mut() = Some(request.url.clone());
                 } else {
                     request.deny();
@@ -158,6 +183,52 @@ impl WebViewDelegate for ViewDelegate {
             false
         };
         if !allowed && is_blocked(scheme, state.remote.get(), state.local.get()) {
+            block(load);
+        }
+    }
+
+    // Servo only tells where a new window goes once there is one.
+    fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
+        let state = &self.state;
+        if state.popup.borrow().is_some() {
+            return;
+        }
+        let Some(clicked) = state.take_click() else {
+            return;
+        };
+        let popup = request
+            .builder(parent.rendering_context())
+            .delegate(Rc::new(PopupDelegate {
+                opener: Rc::downgrade(state),
+                clicked,
+            }))
+            .build();
+        // It would paint over the page, whose context it shares.
+        popup.hide();
+        *state.popup.borrow_mut() = Some((popup, clicked));
+    }
+}
+
+/// For a window that is never shown. It only tells its opener where it was meant to go.
+struct PopupDelegate {
+    /// `Weak`, because the opener's state holds the window.
+    opener: Weak<DelegateState>,
+    clicked: Instant,
+}
+
+impl WebViewDelegate for PopupDelegate {
+    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+        if let Some(opener) = self.opener.upgrade() {
+            if is_recent(self.clicked) && matches!(request.url.scheme(), "http" | "https") {
+                let mut link = opener.link.borrow_mut();
+                link.get_or_insert_with(|| request.url.clone());
+            }
+        }
+        request.deny();
+    }
+
+    fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+        if is_blocked(load.request.url.scheme(), false, false) {
             block(load);
         }
     }
@@ -211,6 +282,8 @@ struct ServoView {
     needs_render: bool,
     size: Size<u32>,
     last_cursor: DevicePoint,
+    /// The mouse buttons pressed in the view.
+    pressed: Vec<mouse::Button>,
 }
 
 /// Full browser engine backed by [Servo](https://servo.org/) (HTML5, CSS3, JS).
@@ -219,8 +292,20 @@ struct ServoView {
 /// Rendering is software-based via `SoftwareRenderingContext`, producing RGBA
 /// pixel buffers that are uploaded to a texture. It needs iced's `wgpu` renderer.
 ///
-/// Servo allows one instance per process, so creating a second `Servo` panics. Links with
-/// `target=_blank` and `window.open()` do nothing.
+/// Servo allows one instance per process, so creating a second `Servo` panics.
+///
+/// ## Links to a new window
+///
+/// Links with `target=_blank`, links clicked with the middle button and `window.open()` arrive in
+/// `on_action` as `GoToUrl`, before the link is requested. Without `on_action` they open in the
+/// same view.
+///
+/// - It takes a click or Enter in the page within the last two seconds. A script can use any click
+///   for that, and gets one link per click.
+/// - The link has to be http(s). A form that uses POST arrives as a plain URL, without its data.
+/// - `window.open()` returns a window that is never shown. It's closed once it has a link, or two
+///   seconds after the click. It loads nothing while remote content is off. Otherwise a script in
+///   it can still send a beacon, and its favicon is requested.
 ///
 /// ## Security
 ///
@@ -335,6 +420,7 @@ impl Servo {
     ) -> (WebView, Rc<DelegateState>) {
         let state = Rc::new(DelegateState {
             url: RefCell::new(None),
+            page: RefCell::new(None),
             cursor: Cell::new(Cursor::Default),
             frame_ready: Cell::new(false),
             remote: Cell::new(self.remote_content.get()),
@@ -343,6 +429,8 @@ impl Servo {
             requested: RefCell::new(url.clone()),
             approved: RefCell::new(None),
             moved: Cell::new(false),
+            popup: RefCell::new(None),
+            link: RefCell::new(None),
         });
         let mut builder = WebViewBuilder::new(
             &self.instance,
@@ -372,7 +460,7 @@ impl Servo {
             view.webview = webview;
             view.delegate_state = state;
         } else {
-            view.delegate_state.clicked.set(None);
+            view.delegate_state.forget_click();
             *view.delegate_state.requested.borrow_mut() = Some(url.clone());
             view.webview.load(url.clone());
         }
@@ -471,6 +559,14 @@ impl Engine for Servo {
             if state.frame_ready.take() {
                 view.needs_render = true;
             }
+            let popup_is_done =
+                state.popup.borrow().as_ref().is_some_and(|(_, clicked)| {
+                    state.link.borrow().is_some() || !is_recent(*clicked)
+                });
+            // Not in a callback, where Servo still uses it.
+            if popup_is_done {
+                state.popup.take();
+            }
         }
     }
 
@@ -522,6 +618,7 @@ impl Engine for Servo {
             needs_render: true,
             size,
             last_cursor: DevicePoint::new(phys.width as f32 / 2.0, phys.height as f32 / 2.0),
+            pressed: Vec::new(),
         };
         self.views.insert(view)
     }
@@ -569,7 +666,8 @@ impl Engine for Servo {
             return;
         };
         if let Some(event) = super::keys::convert(&event) {
-            if event.state == KeyState::Down && event.key == Key::Named(NamedKey::Enter) {
+            let enter = Key::Named(NamedKey::Enter);
+            if event.state == KeyState::Down && !event.repeat && event.key == enter {
                 view.delegate_state.clicked.set(Some(Instant::now()));
             }
             view.webview
@@ -598,6 +696,7 @@ impl Engine for Servo {
 
         match event {
             mouse::Event::ButtonPressed(button) => {
+                view.pressed.push(button);
                 if let Some(servo_btn) = iced_button_to_servo(button) {
                     view.webview.notify_input_event(InputEvent::MouseButton(
                         MouseButtonEvent::new(
@@ -609,7 +708,11 @@ impl Engine for Servo {
                 }
             }
             mouse::Event::ButtonReleased(button) => {
-                view.delegate_state.clicked.set(Some(Instant::now()));
+                // Something above the view can have taken the press.
+                if view.pressed.contains(&button) {
+                    view.pressed.retain(|&pressed| pressed != button);
+                    view.delegate_state.clicked.set(Some(Instant::now()));
+                }
                 if let Some(servo_btn) = iced_button_to_servo(button) {
                     view.webview.notify_input_event(InputEvent::MouseButton(
                         MouseButtonEvent::new(
@@ -668,6 +771,7 @@ impl Engine for Servo {
                 self.load(id, url);
             }
         } else {
+            view.delegate_state.forget_click();
             *view.delegate_state.requested.borrow_mut() = view.webview.url();
             view.webview.reload();
         }
@@ -688,6 +792,7 @@ impl Engine for Servo {
 
     fn go_forward(&mut self, id: ViewId) {
         if let Some(view) = self.views.get(id) {
+            view.delegate_state.forget_click();
             view.delegate_state.moved.set(true);
             view.webview.go_forward(1);
         }
@@ -695,6 +800,7 @@ impl Engine for Servo {
 
     fn go_back(&mut self, id: ViewId) {
         if let Some(view) = self.views.get(id) {
+            view.delegate_state.forget_click();
             view.delegate_state.moved.set(true);
             view.webview.go_back(1);
         }
@@ -711,6 +817,11 @@ impl Engine for Servo {
             .get(id)
             .and_then(|view| view.webview.page_title())
             .unwrap_or_default()
+    }
+
+    fn take_anchor_click(&mut self, id: ViewId) -> Option<String> {
+        let link = self.views.get(id)?.delegate_state.link.take();
+        link.map(Into::into)
     }
 
     fn get_cursor(&self, id: ViewId) -> Interaction {

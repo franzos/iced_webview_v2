@@ -221,8 +221,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     /// remote images.
     ///
     /// With both, a clicked http(s) link arrives here as [`Action::GoToUrl`]. Pass it to `update`
-    /// to follow it. Links with other schemes, such as `mailto:`, do nothing. Servo and CEF follow
-    /// links on their own.
+    /// to follow it. Links with other schemes, such as `mailto:`, do nothing.
+    ///
+    /// Servo and CEF follow links on their own, except for links to a new window
+    /// (`target=_blank`, `window.open()`). Those arrive here too if the user clicked or pressed
+    /// Enter in the last two seconds, at most one per click. Without this mapper, they open in the
+    /// same view.
     pub fn on_action(mut self, mapper: impl Fn(Action) -> Message + Send + Sync + 'static) -> Self {
         self.action_mapper = Some(Arc::new(mapper));
         self
@@ -297,6 +301,12 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Some(mapper) => Task::done(mapper(Action::GoToUrl(view_id, url))),
             None => self.update(Action::GoToUrl(view_id, url)),
         }
+    }
+
+    /// Follow the links that were found while the engine worked, which it does for all views.
+    fn follow_links(&mut self, tasks: &mut Vec<Task<Message>>) {
+        let ids: Vec<_> = self.urls.keys().copied().collect();
+        tasks.extend(ids.into_iter().map(|id| self.follow_link(id)));
     }
 
     /// Show the images that arrived and fetch the ones found during layout.
@@ -392,6 +402,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             }
             Action::Update(id) => {
                 self.engine.update();
+                self.follow_links(&mut tasks);
 
                 self.engine.request_render(id);
                 tasks.push(self.update_images());
@@ -399,6 +410,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             }
             Action::UpdateAll => {
                 self.engine.update();
+                self.follow_links(&mut tasks);
 
                 self.engine.render();
                 tasks.push(self.update_images());

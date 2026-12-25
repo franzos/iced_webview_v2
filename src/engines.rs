@@ -71,6 +71,11 @@ pub type ViewId = usize;
 #[cfg(any(feature = "litehtml", feature = "blitz"))]
 const FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// How long after a click or Enter a page may open a link in a new window. In Servo also how long
+/// the window may take to navigate, and how long a page may navigate while remote content is off.
+#[cfg(any(feature = "servo", feature = "cef"))]
+const CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Trait to handle multiple browser engines
 /// Passing a View id that does not exist is handled gracefully (no-op / defaults)
 pub trait Engine {
@@ -162,7 +167,8 @@ pub trait Engine {
     }
 
     /// Take the last anchor click URL from a view, if any.
-    /// Called after mouse and keyboard events to detect link navigation.
+    /// Called after `update` and after mouse and keyboard events to detect link navigation.
+    /// Engines that handle URLs only report links to a new window, with their full URL.
     fn take_anchor_click(&mut self, _id: ViewId) -> Option<String> {
         None
     }

@@ -3,12 +3,13 @@ use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 use iced::keyboard::{self, key::Named};
 use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 
-use super::{Engine, PageType, PixelFormat, ViewId, ViewManager};
+use super::{Engine, PageType, PixelFormat, ViewId, ViewManager, CLICK_TIMEOUT};
 use crate::ImageInfo;
 
 // Pull in all CEF types, traits, and macros. The wrap_*! macros reference
@@ -23,9 +24,34 @@ struct SharedState {
     frame_buffer: Option<(Vec<u8>, u32, u32)>,
     url: Option<String>,
     title: Option<String>,
+    /// The last click or Enter that hasn't led to a new window.
+    clicked: Option<Instant>,
+    /// Where a click meant to open a new window.
+    link: Option<String>,
     cursor_type: CursorType,
     size: Size<u32>,
     scale_factor: f32,
+}
+
+impl SharedState {
+    /// The app goes to another page, which must not use the click, nor open its link.
+    fn forget_click(&mut self) {
+        self.clicked = None;
+        self.link = None;
+    }
+
+    /// Keep the address of a new window for the app. Chromium lets a script open any number of them
+    /// for five seconds after any key or click.
+    fn new_window(&mut self, url: Option<&CefString>, user_gesture: c_int) {
+        // `window.open()` has no address.
+        let url = url.map(CefString::to_string).filter(|url| !url.is_empty());
+        if user_gesture == 1 && url.is_some() {
+            let clicked = self.clicked.take();
+            if clicked.is_some_and(|at| at.elapsed() <= CLICK_TIMEOUT) {
+                self.link = url;
+            }
+        }
+    }
 }
 
 // -- CEF App handler --
@@ -167,6 +193,18 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            // Or the next page could use the click that led to it.
+            if frame.is_some_and(|frame| frame.is_main() == 1) {
+                self.shared.borrow_mut().clicked = None;
+            }
+        }
+
         // `on_address_change` isn't called for Chromium's error page.
         fn on_load_error(
             &self,
@@ -185,7 +223,9 @@ wrap_load_handler! {
 }
 
 wrap_life_span_handler! {
-    struct OsrLifeSpanHandler;
+    struct OsrLifeSpanHandler {
+        shared: Rc<RefCell<SharedState>>,
+    }
 
     impl LifeSpanHandler {
         // A popup would open a window of its own.
@@ -194,10 +234,10 @@ wrap_life_span_handler! {
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: c_int,
-            _target_url: Option<&CefString>,
+            target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: c_int,
+            user_gesture: c_int,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
@@ -205,6 +245,31 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut c_int>,
         ) -> c_int {
+            self.shared.borrow_mut().new_window(target_url, user_gesture);
+            1
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct OsrRequestHandler {
+        shared: Rc<RefCell<SharedState>>,
+    }
+
+    impl RequestHandler {
+        // For a middle click or Ctrl+click, which would load the link in this view.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: c_int,
+        ) -> c_int {
+            if target_disposition == WindowOpenDisposition::CURRENT_TAB {
+                return 0;
+            }
+            self.shared.borrow_mut().new_window(target_url, user_gesture);
             1
         }
     }
@@ -228,6 +293,7 @@ wrap_client! {
         life_span_handler: LifeSpanHandler,
         load_handler: LoadHandler,
         focus_handler: FocusHandler,
+        request_handler: RequestHandler,
     }
 
     impl Client {
@@ -249,6 +315,10 @@ wrap_client! {
 
         fn focus_handler(&self) -> Option<FocusHandler> {
             Some(self.focus_handler.clone())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request_handler.clone())
         }
     }
 }
@@ -287,8 +357,23 @@ impl CefView {
 ///
 /// Only Linux is supported. `set_remote_content` returns `false` and has no
 /// effect. Chromium copies and pastes through the system clipboard on its own,
-/// so `on_copy` isn't called. Links with `target=_blank` and `window.open()` do
-/// nothing.
+/// so `on_copy` isn't called.
+///
+/// ## Links to a new window
+///
+/// Links with `target=_blank`, links clicked with the middle button, Ctrl or
+/// Shift, and `window.open()` with a URL arrive in `on_action` as `GoToUrl`.
+/// Without `on_action` they open in the same view.
+///
+/// - It takes a click or Enter in the page within the last two seconds that
+///   Chromium counts as a user gesture. A script can use any click for that,
+///   and gets one link per click.
+/// - The link has to be http(s). A form that uses POST arrives as a plain URL,
+///   without its data.
+/// - `window.open()` returns `null`, so a script can't set the URL later.
+/// - The app gets the link before the page is requested, but Chromium looks up
+///   the host when the cursor is over a link, and connects to it when the mouse
+///   button goes down.
 ///
 /// ## Sandbox
 ///
@@ -620,6 +705,8 @@ impl Engine for Cef {
             frame_buffer: None,
             url: None,
             title: None,
+            clicked: None,
+            link: None,
             cursor_type: CursorType::POINTER,
             size,
             scale_factor: self.scale_factor,
@@ -627,7 +714,7 @@ impl Engine for Cef {
 
         let render_handler = OsrRenderHandler::new(Rc::clone(&shared));
         let display_handler = OsrDisplayHandler::new(Rc::clone(&shared));
-        let life_span_handler = OsrLifeSpanHandler::new();
+        let life_span_handler = OsrLifeSpanHandler::new(Rc::clone(&shared));
         let load_handler = OsrLoadHandler::new(Rc::clone(&shared));
         let mut client = OsrClient::new(
             render_handler,
@@ -635,6 +722,7 @@ impl Engine for Cef {
             life_span_handler,
             load_handler,
             OsrFocusHandler::new(),
+            OsrRequestHandler::new(Rc::clone(&shared)),
         );
 
         let window_info = WindowInfo::default().set_as_windowless(0);
@@ -733,6 +821,11 @@ impl Engine for Cef {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
+        let enter = keyboard::Key::Named(Named::Enter);
+        if matches!(&event, keyboard::Event::KeyPressed { key, repeat: false, .. } if *key == enter)
+        {
+            view.shared.borrow_mut().clicked = Some(Instant::now());
+        }
         if let Some(host) = view.browser.host() {
             for event in key_events(&event) {
                 host.send_key_event(Some(&event));
@@ -769,6 +862,10 @@ impl Engine for Cef {
             }
             mouse::Event::ButtonReleased(button) => {
                 if let Some((button, flag)) = iced_button_to_cef(button) {
+                    // Something above the view can have taken the press.
+                    if view.buttons & flag != 0 {
+                        view.shared.borrow_mut().clicked = Some(Instant::now());
+                    }
                     view.buttons &= !flag;
                     host.send_mouse_click_event(
                         Some(&view.mouse_event(self.modifiers)),
@@ -815,6 +912,7 @@ impl Engine for Cef {
         let Some(frame) = view.browser.main_frame() else {
             return;
         };
+        view.shared.borrow_mut().forget_click();
 
         match page_type {
             PageType::Url(url) => {
@@ -834,18 +932,21 @@ impl Engine for Cef {
 
     fn refresh(&mut self, id: ViewId) {
         if let Some(view) = self.views.get(id) {
+            view.shared.borrow_mut().forget_click();
             view.browser.reload();
         }
     }
 
     fn go_forward(&mut self, id: ViewId) {
         if let Some(view) = self.views.get(id) {
+            view.shared.borrow_mut().forget_click();
             view.browser.go_forward();
         }
     }
 
     fn go_back(&mut self, id: ViewId) {
         if let Some(view) = self.views.get(id) {
+            view.shared.borrow_mut().forget_click();
             view.browser.go_back();
         }
     }
@@ -861,6 +962,10 @@ impl Engine for Cef {
             .get(id)
             .map(|v| v.title.clone())
             .unwrap_or_default()
+    }
+
+    fn take_anchor_click(&mut self, id: ViewId) -> Option<String> {
+        self.views.get(id)?.shared.borrow_mut().link.take()
     }
 
     fn get_cursor(&self, id: ViewId) -> Interaction {
@@ -1044,6 +1149,36 @@ mod tests {
     use super::*;
     use iced::keyboard::key::{Code, NativeCode, Physical};
     use iced::keyboard::Modifiers;
+
+    #[test]
+    fn one_link_per_click() {
+        let mut state = SharedState {
+            frame_buffer: None,
+            url: None,
+            title: None,
+            clicked: None,
+            link: None,
+            cursor_type: CursorType::POINTER,
+            size: Size::new(1, 1),
+            scale_factor: 1.0,
+        };
+        let mut open = |clicked, url: &str, gesture| {
+            if clicked {
+                state.clicked = Some(Instant::now());
+            }
+            state.new_window(Some(&CefString::from(url)), gesture);
+            state.link.take()
+        };
+        let link = "https://a.example/";
+        assert_eq!(open(false, link, 1), None);
+        assert_eq!(open(true, link, 0), None);
+        assert_eq!(open(false, "", 1), None);
+        assert_eq!(open(false, link, 1).as_deref(), Some(link));
+        assert_eq!(open(false, link, 1), None);
+        state.clicked = Instant::now().checked_sub(CLICK_TIMEOUT);
+        state.new_window(Some(&CefString::from(link)), 1);
+        assert_eq!(state.link, None);
+    }
 
     fn character(c: &str) -> keyboard::Key {
         keyboard::Key::Character(c.into())
