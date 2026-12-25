@@ -251,6 +251,7 @@ cargo run --example webview --no-default-features --features blitz
 - **One per process** - `Cef::try_new()` returns an error for a second engine.
 - **Popups** - `window.open()` and links with `target=_blank` open no window, `on_action` gets their URL. That takes a click or Enter in the last two seconds that Chromium counts as a user gesture, and one click gives one link at most. A form that uses POST arrives as a plain URL, and `window.open()` without a URL does nothing. Chromium looks up a link's host when the cursor is over it and connects to it when the mouse button goes down, before the app gets the link.
 - **Forms** - the suggestions of a `<datalist>` aren't shown. The list of a `<select>` is, and so are the pickers for dates, times and colors. In a frame of another site, a list can close at once if the same click gives the view the focus. The next click opens it.
+- **Keys** - typed text is right on every layout, but `event.key` assumes a US keyboard. It's right for `a` to `z`, and for digits and punctuation that take Shift on both keyboards or on neither. For `ü`, or a `+` typed without Shift, it isn't. `event.code` is empty.
 - **Non-FHS systems** - on Guix and Nix, run it in an FHS container, so that Chromium's processes find their resources and libraries.
 - **Text selection** - `get_selected_text()` returns `None`.
 

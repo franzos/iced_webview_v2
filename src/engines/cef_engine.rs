@@ -1181,7 +1181,11 @@ fn key_events(event: &keyboard::Event) -> Vec<KeyEvent> {
         ),
         _ => (KeyEventType::KEYUP, "", false),
     };
-    let key_code = windows_key_code(key, *physical_key);
+    let key_code = match modified_key {
+        keyboard::Key::Character(c) => us_key_code(c, *location, modifiers.shift()),
+        _ => None,
+    }
+    .or_else(|| windows_key_code(key, *physical_key));
     if key_code.is_none() && text.is_empty() {
         return Vec::new();
     }
@@ -1235,10 +1239,60 @@ fn typed_text<'a>(
     }
 }
 
+/// Chromium derives `event.key` from this code and Shift, as on a US keyboard.
+fn us_key_code(character: &str, location: keyboard::Location, shift: bool) -> Option<c_int> {
+    if location == keyboard::Location::Numpad {
+        match character {
+            "*" => return Some(0x6A),
+            "+" => return Some(0x6B),
+            "-" => return Some(0x6D),
+            "." => return Some(0x6E),
+            "/" => return Some(0x6F),
+            _ => {}
+        }
+    }
+    let (code, shifted) = match character {
+        ";" => (0xBA, false),
+        ":" => (0xBA, true),
+        "=" => (0xBB, false),
+        "+" => (0xBB, true),
+        "," => (0xBC, false),
+        "<" => (0xBC, true),
+        "-" => (0xBD, false),
+        "_" => (0xBD, true),
+        "." => (0xBE, false),
+        ">" => (0xBE, true),
+        "/" => (0xBF, false),
+        "?" => (0xBF, true),
+        "`" => (0xC0, false),
+        "~" => (0xC0, true),
+        "[" => (0xDB, false),
+        "{" => (0xDB, true),
+        "\\" => (0xDC, false),
+        "|" => (0xDC, true),
+        "]" => (0xDD, false),
+        "}" => (0xDD, true),
+        "'" => (0xDE, false),
+        "\"" => (0xDE, true),
+        ")" => (0x30, true),
+        "!" => (0x31, true),
+        "@" => (0x32, true),
+        "#" => (0x33, true),
+        "$" => (0x34, true),
+        "%" => (0x35, true),
+        "^" => (0x36, true),
+        "&" => (0x37, true),
+        "*" => (0x38, true),
+        "(" => (0x39, true),
+        _ => return None,
+    };
+    (shifted == shift).then_some(code)
+}
+
 /// `None` for keys that aren't passed on unless they type something.
 fn windows_key_code(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> Option<c_int> {
     let code = match key {
-        // The other characters have no code of their own: `.` would be Delete.
+        // For other characters the number means something else: `.` would be Delete.
         keyboard::Key::Character(_) => key
             .to_latin(physical_key)
             .filter(char::is_ascii_alphanumeric)
@@ -1409,6 +1463,7 @@ mod tests {
 
     fn press(key: keyboard::Key, text: &str, modifiers: Modifiers) -> Vec<(u32, i32, u16)> {
         press_at(
+            key.clone(),
             key,
             Physical::Unidentified(NativeCode::Unidentified),
             text,
@@ -1419,13 +1474,14 @@ mod tests {
     /// Type, key code and character of each event.
     fn press_at(
         key: keyboard::Key,
+        modified_key: keyboard::Key,
         physical_key: Physical,
         text: &str,
         modifiers: Modifiers,
     ) -> Vec<(u32, i32, u16)> {
         key_events(&keyboard::Event::KeyPressed {
-            modified_key: key.clone(),
             key,
+            modified_key,
             physical_key,
             location: keyboard::Location::Standard,
             modifiers,
@@ -1453,15 +1509,23 @@ mod tests {
             ("a", "a", none, 0x41),
             ("a", "A", Modifiers::SHIFT, 0x41),
             ("2", "@", Modifiers::SHIFT, 0x32),
-            (".", ".", none, 0),
-            ("'", "'", none, 0),
+            (".", ".", none, 0xBE),
+            ("'", "'", none, 0xDE),
+            (".", ":", Modifiers::SHIFT, 0xBA),
+            ("8", "(", Modifiers::SHIFT, 0x39),
+            ("8", "[", none, 0xDB),
+            // On a US keyboard, `/` needs no Shift and `+` does.
+            ("7", "/", Modifiers::SHIFT, 0x37),
+            ("+", "+", none, 0),
+            ("\u{df}", "\u{df}", none, 0),
             // AltGr on a German layout, as Windows and as X11 report it.
             ("q", "@", Modifiers::CTRL | Modifiers::ALT, 0x51),
             ("q", "@", none, 0x51),
         ] {
             let unit = text.encode_utf16().next().unwrap();
+            let physical = Physical::Unidentified(NativeCode::Unidentified);
             assert_eq!(
-                press(character(key), text, modifiers),
+                press_at(character(key), character(text), physical, text, modifiers),
                 [(DOWN, code, unit), (CHAR, code, unit)],
                 "{key} {text}"
             );
@@ -1510,8 +1574,9 @@ mod tests {
     fn shortcuts_type_nothing() {
         for (key, code) in [("c", Code::KeyC), ("\u{441}", Code::KeyC)] {
             for text in ["\u{3}", key] {
+                let (key, code) = (character(key), Physical::Code(code));
                 assert_eq!(
-                    press_at(character(key), Physical::Code(code), text, Modifiers::CTRL),
+                    press_at(key.clone(), key, code, text, Modifiers::CTRL),
                     [(DOWN, 0x43, 0)]
                 );
             }
@@ -1519,6 +1584,10 @@ mod tests {
         assert_eq!(
             press(character("c"), "c", Modifiers::LOGO),
             [(DOWN, 0x43, 0)]
+        );
+        assert_eq!(
+            press(character("/"), "/", Modifiers::CTRL),
+            [(DOWN, 0xBF, 0)]
         );
         let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
         assert_eq!(press(character("1"), "1", ctrl_alt), [(DOWN, 0x31, 0)]);
@@ -1549,6 +1618,16 @@ mod tests {
         let digit = keypad(character("1"), Some("1"));
         assert_eq!(codes(&digit), [(0x31, 0x31), (0x31, 0x31)]);
         assert!(digit.iter().all(|event| event.modifiers == 2 | 512 | 8192));
+        for (operator, code) in [
+            ("*", 0x6A),
+            ("+", 0x6B),
+            ("-", 0x6D),
+            (".", 0x6E),
+            ("/", 0x6F),
+        ] {
+            let events = keypad(character(operator), Some(operator));
+            assert_eq!(events[0].windows_key_code, code);
+        }
         let end = keypad(keyboard::Key::Named(Named::End), None);
         assert_eq!(codes(&end), [(0x23, 0)]);
     }
