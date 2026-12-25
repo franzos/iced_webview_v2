@@ -8,17 +8,21 @@ use iced::mouse::{self, Interaction};
 use iced::{Point, Size};
 
 use super::blitz_net::{embeds_images, Provider};
-use super::{Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager, FRAME_TIME};
+use super::{
+    ClipboardRequest, Engine, GpuFrame, GpuFrameHandle, PageType, ViewId, ViewManager, FRAME_TIME,
+};
 use crate::ImageInfo;
 
 use anyrender_vello::VelloScenePainter;
-use blitz_dom::{BaseDocument, Document, DocumentConfig, DocumentMutator, NodeId};
+use blitz_dom::{
+    local_name, BaseDocument, Document, DocumentConfig, DocumentMutator, ElementData, NodeId,
+};
 use blitz_html::DocumentHtmlParser;
 use blitz_paint::paint_scene;
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
-    BlitzWheelPhase, BlitzWheelSource, KeyState, MouseEventButton, MouseEventButtons,
-    PointerCoords, PointerDetails, UiEvent, UiEventData,
+    BlitzImeEvent, BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta,
+    BlitzWheelEvent, BlitzWheelPhase, BlitzWheelSource, KeyState, MouseEventButton,
+    MouseEventButtons, PointerCoords, PointerDetails, UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Method, NetProvider};
@@ -28,7 +32,7 @@ use cursor_icon::CursorIcon;
 use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::{Tracer, TreeBuilderOpts};
 use html5ever::ParseOpts;
-use keyboard_types::{Key, Modifiers};
+use keyboard_types::Modifiers;
 use url::Url;
 
 /// Styling, layout and painting recurse. Grids need the most stack, 4.5 KB per level.
@@ -108,6 +112,8 @@ struct BlitzView {
     mouse_buttons: MouseEventButtons,
     /// The element that gets the focus back with the view.
     unfocused: Option<NodeId>,
+    /// Only a key press sets it.
+    clipboard: Option<ClipboardRequest>,
     size: Size<u32>,
     scale: f32,
 }
@@ -130,8 +136,13 @@ impl Drop for BlitzView {
 /// ## Input
 ///
 /// Keys go to the text field that has the focus, and Tab moves it. They don't scroll the page.
-/// There is no clipboard: pasting and cutting do nothing, and `on_copy` gets the text selected on
-/// the page. Submitting a form follows a link if its method is GET, otherwise it does nothing.
+/// Submitting a form follows a link if its method is GET, otherwise it does nothing.
+///
+/// Ctrl+C, Ctrl+X and Ctrl+V, or Cmd on macOS, copy, cut and paste in text fields, and Shift+Delete
+/// cuts. Password fields only paste, `readonly` ones only copy. There is no undo.
+///
+/// Pasting needs `on_action`. It inserts up to 64 KB, in an `<input>` without line breaks, and only
+/// if the field still has the focus when the clipboard answers.
 ///
 /// ## Nesting
 ///
@@ -418,6 +429,79 @@ fn focused_element(doc: &BaseDocument) -> Option<NodeId> {
     doc.get_node(id)?.is_focussed().then_some(id)
 }
 
+fn text_field(doc: &BaseDocument, id: NodeId) -> Option<&ElementData> {
+    let element = doc.get_node(id)?.element_data()?;
+    element.text_input_data().is_some().then_some(element)
+}
+
+fn is_password(field: &ElementData) -> bool {
+    field
+        .attr(local_name!("type"))
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
+}
+
+/// Replace the selection of the text field that has the focus.
+fn replace_selection(doc: &mut BaseDocument, text: String) {
+    // `UiEventData::Paste` wouldn't scroll the field to the caret.
+    let commit = UiEventData::Ime(BlitzImeEvent::Commit(text));
+    doc.handle_ui_event(UiEvent::new(commit, now()));
+}
+
+/// The text selected in the field that has the focus, or had it when the view lost it, otherwise
+/// the text selected on the page.
+fn selected_text(view: &BlitzView) -> Option<String> {
+    let doc = view.document.as_ref()?;
+    let field = focused_element(doc).or(view.unfocused);
+    let field = field.and_then(|id| text_field(doc, id));
+    let selected = field.and_then(|field| {
+        let text = field.text_input_data()?.editor.selected_text()?;
+        Some((!is_password(field)).then(|| text.to_string()))
+    });
+    selected.unwrap_or_else(|| doc.get_selected_text())
+}
+
+/// `x`, `c` or `v` if the key cuts, copies or pastes.
+fn clipboard_key(event: &keyboard::Event) -> Option<char> {
+    let keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+    if *modifiers == keyboard::Modifiers::SHIFT && *modified_key == delete {
+        return Some('x');
+    }
+    let latin = modifiers.command().then(|| key.to_latin(*physical_key))?;
+    latin.filter(|key| matches!(key, 'x' | 'c' | 'v'))
+}
+
+/// Do the part of a clipboard key that needs no clipboard, and return the rest.
+fn press_clipboard_key(view: &mut BlitzView, key: char) -> Option<ClipboardRequest> {
+    if key == 'c' {
+        return selected_text(view).map(ClipboardRequest::Copy);
+    }
+    let doc = view.document.as_mut()?;
+    let id = focused_element(doc)?;
+    let field = text_field(doc, id)?;
+    if field.has_attr(local_name!("readonly")) || field.has_attr(local_name!("disabled")) {
+        return None;
+    }
+    if key == 'v' {
+        return Some(ClipboardRequest::Paste(id.as_u64()));
+    }
+    if is_password(field) {
+        return None;
+    }
+    let text = field.text_input_data()?.editor.selected_text()?.to_string();
+    replace_selection(doc, String::new());
+    Some(ClipboardRequest::Cut(id.as_u64(), text))
+}
+
 /// Extract the `<title>` text. Blitz has no JavaScript, so the title is
 /// fixed once the document is parsed.
 fn document_title(doc: &BaseDocument) -> String {
@@ -476,6 +560,7 @@ impl Engine for Blitz {
             needs_render: true,
             mouse_buttons: MouseEventButtons::None,
             unfocused: None,
+            clipboard: None,
             size: Size::new(size.width.max(1), size.height.max(1)),
             scale: self.scale_factor,
         };
@@ -533,6 +618,14 @@ impl Engine for Blitz {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
+        view.clipboard = None;
+        if let Some(key) = clipboard_key(&event) {
+            let repeat = matches!(event, keyboard::Event::KeyPressed { repeat: true, .. });
+            if !repeat {
+                view.clipboard = press_clipboard_key(view, key);
+            }
+            return;
+        }
         if let Some(ref mut doc) = view.document {
             if let Some(ke) = iced_keyboard_to_blitz(event) {
                 let data = if ke.state == KeyState::Pressed {
@@ -543,6 +636,56 @@ impl Engine for Blitz {
                 doc.handle_ui_event(UiEvent::new(data, now()));
             }
         }
+    }
+
+    fn take_clipboard_request(&mut self, id: ViewId) -> Option<ClipboardRequest> {
+        self.views.get_mut(id)?.clipboard.take()
+    }
+
+    fn paste(&mut self, id: ViewId, field: u64, text: &str) {
+        let view = self.views.get_mut(id);
+        let Some(doc) = view.and_then(|view| view.document.as_mut()) else {
+            return;
+        };
+        let focused = focused_element(doc).filter(|id| id.as_u64() == field);
+        let input = focused
+            .and_then(|id| text_field(doc, id))
+            .and_then(ElementData::text_input_data);
+        let Some(input) = input else {
+            return;
+        };
+        let text = if input.is_multiline {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.replace(['\r', '\n'], "")
+        };
+        if !text.is_empty() {
+            replace_selection(doc, text);
+        }
+    }
+
+    fn restore_cut(&mut self, id: ViewId, field: u64, text: &str) {
+        let Some(view) = self.views.get_mut(id) else {
+            return;
+        };
+        let Some(doc) = view.document.as_mut() else {
+            return;
+        };
+        let field = NodeId::from_u64(field);
+        doc.with_text_input(field, |mut driver| {
+            driver.collapse_selection();
+            driver.insert_or_replace_selection(text);
+        });
+        // Blitz only does this for the field that has the focus.
+        if let Some(node) = doc.get_node_mut(field) {
+            let layout = node.final_layout();
+            let (width, height) = (layout.content_box_width(), layout.content_box_height());
+            let element = node.element_data_mut();
+            if let Some(input) = element.and_then(ElementData::text_input_data_mut) {
+                input.clamp_scroll_offset(width, height);
+            }
+        }
+        view.needs_render = true;
     }
 
     fn set_focus(&mut self, id: ViewId, focused: bool) {
@@ -801,7 +944,7 @@ impl Engine for Blitz {
     }
 
     fn get_selected_text(&self, id: ViewId) -> Option<String> {
-        self.views.get(id)?.document.as_ref()?.get_selected_text()
+        selected_text(self.views.get(id)?)
     }
 
     fn take_anchor_click(&mut self, id: ViewId) -> Option<String> {
@@ -811,19 +954,11 @@ impl Engine for Blitz {
 
 fn iced_keyboard_to_blitz(event: keyboard::Event) -> Option<BlitzKeyEvent> {
     let converted = super::keys::convert(&event)?;
-    let (state, text, command) = match event {
-        keyboard::Event::KeyPressed {
-            text, modifiers, ..
-        } => (KeyState::Pressed, text, modifiers.command()),
-        keyboard::Event::KeyReleased { modifiers, .. } => {
-            (KeyState::Released, None, modifiers.command())
-        }
+    let (state, text) = match event {
+        keyboard::Event::KeyPressed { text, .. } => (KeyState::Pressed, text),
+        keyboard::Event::KeyReleased { .. } => (KeyState::Released, None),
         keyboard::Event::ModifiersChanged(_) => return None,
     };
-    // Blitz would delete the text without a clipboard to put it on.
-    if command && converted.key == Key::Character("x".into()) {
-        return None;
-    }
 
     Some(BlitzKeyEvent {
         key: converted.key,
@@ -884,7 +1019,7 @@ mod tests {
             location: keyboard::Location::Numpad,
             modifiers,
             text: None,
-            repeat: true,
+            repeat: false,
         }
     }
 
@@ -911,8 +1046,12 @@ mod tests {
     }
 
     fn input_text(engine: &Blitz, id: ViewId) -> String {
+        field_text(engine, id, "input")
+    }
+
+    fn field_text(engine: &Blitz, id: ViewId, selector: &str) -> String {
         let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
-        let input = doc.query_selector("input").unwrap().unwrap();
+        let input = doc.query_selector(selector).unwrap().unwrap();
         let input = doc.get_node(input).unwrap().element_data().unwrap();
         let input = input.text_input_data().unwrap();
         input.editor.raw_text().to_string()
@@ -921,18 +1060,6 @@ mod tests {
     const MOVED: mouse::Event = mouse::Event::CursorMoved {
         position: Point::ORIGIN,
     };
-
-    #[test]
-    fn cutting_does_nothing() {
-        let event = |key, modified, modifiers| {
-            iced_keyboard_to_blitz(press(character(key), character(modified), modifiers))
-        };
-        let command = IcedModifiers::COMMAND;
-        assert!(event("ч", "ч", command).is_none());
-        assert!(event("x", "X", command | IcedModifiers::SHIFT).is_none());
-        let all = event("a", "a", command).unwrap();
-        assert_eq!(all.key, Key::Character("a".to_string()));
-    }
 
     #[test]
     fn typing_into_a_text_field() {
@@ -955,12 +1082,301 @@ mod tests {
         send(named(Named::ArrowLeft), named(Named::ArrowLeft), shift);
         assert_eq!(send(character("b"), character("b"), none), "Aa@b");
 
-        send(character("a"), character("a"), IcedModifiers::COMMAND);
-        for key in ["x", "c", "v"] {
-            let text = send(character(key), character(key), IcedModifiers::COMMAND);
-            assert_eq!(text, "Aa@b", "{key}");
+        assert_eq!(shortcut(&mut engine, id, "a"), "");
+        assert_eq!(shortcut(&mut engine, id, "c"), "copy Aa@b");
+        assert_eq!(input_text(&engine, id), "Aa@b");
+        assert_eq!(shortcut(&mut engine, id, "x"), "cut Aa@b");
+        assert_eq!(input_text(&engine, id), "");
+        assert_eq!(shortcut(&mut engine, id, "x"), "");
+        assert_eq!(shortcut(&mut engine, id, "c"), "");
+        assert_eq!(shortcut(&mut engine, id, "v"), "paste");
+        assert_eq!(input_text(&engine, id), "");
+        let key = character("c");
+        engine.handle_keyboard_event(id, press(key.clone(), key, none));
+        assert_eq!(input_text(&engine, id), "c");
+    }
+
+    /// What the last key wanted from the clipboard.
+    fn request(engine: &mut Blitz, id: ViewId) -> String {
+        match engine.take_clipboard_request(id) {
+            Some(ClipboardRequest::Copy(text)) => format!("copy {text}"),
+            Some(ClipboardRequest::Cut(_, text)) => format!("cut {text}"),
+            Some(ClipboardRequest::Paste(_)) => "paste".to_string(),
+            None => String::new(),
         }
-        assert_eq!(send(character("c"), character("c"), none), "c");
+    }
+
+    fn shortcut(engine: &mut Blitz, id: ViewId, key: &str) -> String {
+        let key = character(key);
+        engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::COMMAND));
+        request(engine, id)
+    }
+
+    fn named(engine: &mut Blitz, id: ViewId, key: Named, modifiers: IcedModifiers) {
+        let key = IcedKey::Named(key);
+        engine.handle_keyboard_event(id, press(key.clone(), key, modifiers));
+    }
+
+    /// Pastes into the field that has the focus.
+    fn paste(engine: &mut Blitz, id: ViewId, text: &str) {
+        let key = character("v");
+        engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::COMMAND));
+        if let Some(ClipboardRequest::Paste(field)) = engine.take_clipboard_request(id) {
+            engine.paste(id, field, text);
+        }
+    }
+
+    #[test]
+    fn clipboard_keys() {
+        let shift = IcedModifiers::SHIFT;
+        let (mut engine, id) = page("<input value=text>");
+        named(&mut engine, id, Named::Tab, IcedModifiers::empty());
+
+        named(&mut engine, id, Named::Delete, shift);
+        assert_eq!(request(&mut engine, id), "");
+        assert_eq!(input_text(&engine, id), "text");
+        shortcut(&mut engine, id, "a");
+        named(&mut engine, id, Named::Delete, shift);
+        assert_eq!(request(&mut engine, id), "cut text");
+        assert_eq!(input_text(&engine, id), "");
+        named(&mut engine, id, Named::Insert, shift);
+        assert_eq!(request(&mut engine, id), "");
+
+        paste(&mut engine, id, "more");
+        shortcut(&mut engine, id, "a");
+        for key in ["c", "x", "v"] {
+            let mut event = press(character(key), character(key), IcedModifiers::COMMAND);
+            if let keyboard::Event::KeyPressed { repeat, .. } = &mut event {
+                *repeat = true;
+            }
+            engine.handle_keyboard_event(id, event);
+            assert_eq!(request(&mut engine, id), "", "{key} held down");
+        }
+        assert_eq!(input_text(&engine, id), "more");
+        // `press` sends the physical X.
+        assert_eq!(shortcut(&mut engine, id, "ч"), "cut more");
+
+        // A request nobody took ends with the next key.
+        let key = character("v");
+        engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::COMMAND));
+        named(&mut engine, id, Named::ArrowLeft, shift);
+        assert_eq!(request(&mut engine, id), "");
+    }
+
+    #[test]
+    fn paste_goes_to_the_field_that_asked() {
+        let none = IcedModifiers::empty();
+        let (mut engine, id) = page("<input id=a><input id=b><button>");
+        assert_eq!(shortcut(&mut engine, id, "v"), "", "no field has the focus");
+        named(&mut engine, id, Named::Tab, none);
+        let key = character("v");
+        engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::COMMAND));
+        let Some(ClipboardRequest::Paste(field)) = engine.take_clipboard_request(id) else {
+            panic!("no paste");
+        };
+        let texts = |engine: &Blitz| ["#a", "#b"].map(|input| field_text(engine, id, input));
+
+        for _ in 0..2 {
+            named(&mut engine, id, Named::Tab, none);
+            engine.paste(id, field, "text");
+            assert_eq!(texts(&engine), ["", ""]);
+        }
+        assert_eq!(shortcut(&mut engine, id, "v"), "", "a button has the focus");
+        for _ in 0..2 {
+            named(&mut engine, id, Named::Tab, IcedModifiers::SHIFT);
+        }
+        engine.set_focus(id, false);
+        engine.paste(id, field, "text");
+        assert_eq!(texts(&engine), ["", ""]);
+
+        engine.set_focus(id, true);
+        engine.request_render(id);
+        settle(&mut engine, id);
+        engine.paste(id, field, "text");
+        assert_eq!(texts(&engine), ["text", ""]);
+        settle(&mut engine, id);
+        engine.remove_view(id);
+        engine.paste(id, field, "text");
+    }
+
+    #[test]
+    fn pasted_text_fits_the_field() {
+        let none = IcedModifiers::empty();
+        let (mut engine, id) = page("<input value=old><textarea>old</textarea>");
+        for (selector, lines, trailing) in [
+            ("input", "abc\u{1f468}\u{200d}\u{1f469}e\u{301}", ""),
+            (
+                "textarea",
+                "a\nb\nc\n\u{1f468}\u{200d}\u{1f469}e\u{301}",
+                "\n",
+            ),
+        ] {
+            named(&mut engine, id, Named::Tab, none);
+            shortcut(&mut engine, id, "a");
+            paste(&mut engine, id, "");
+            assert_eq!(field_text(&engine, id, selector), "old");
+            paste(
+                &mut engine,
+                id,
+                "a\r\nb\rc\n\u{1f468}\u{200d}\u{1f469}e\u{301}",
+            );
+            assert_eq!(field_text(&engine, id, selector), lines);
+            paste(&mut engine, id, "\r\n");
+            let expected = format!("{lines}{trailing}");
+            assert_eq!(field_text(&engine, id, selector), expected);
+        }
+    }
+
+    #[test]
+    fn failed_cut_puts_the_text_back() {
+        let none = IcedModifiers::empty();
+        let cut = |engine: &mut Blitz, id| {
+            named(engine, id, Named::Tab, none);
+            shortcut(engine, id, "a");
+            let key = character("x");
+            engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::COMMAND));
+            match engine.take_clipboard_request(id) {
+                Some(ClipboardRequest::Cut(field, text)) => (field, text),
+                _ => panic!("nothing was cut"),
+            }
+        };
+        let html = "<input value=text><button>";
+
+        let (mut engine, id) = page(html);
+        let (field, text) = cut(&mut engine, id);
+        paste(&mut engine, id, "abc");
+        shortcut(&mut engine, id, "a");
+        engine.restore_cut(id, field, &text);
+        assert_eq!(input_text(&engine, id), "abctext");
+        paste(&mut engine, id, "!");
+        assert_eq!(input_text(&engine, id), "abctext!");
+
+        // The button has the focus and keeps it, then the view has none.
+        let (mut engine, id) = page(html);
+        let (field, text) = cut(&mut engine, id);
+        named(&mut engine, id, Named::Tab, none);
+        let focus = |engine: &Blitz| {
+            focused_element(engine.views.get(id).unwrap().document.as_ref().unwrap())
+        };
+        let button = focus(&engine);
+        assert!(button.is_some_and(|button| button.as_u64() != field));
+        settle(&mut engine, id);
+        engine.restore_cut(id, field, &text);
+        assert_eq!(input_text(&engine, id), "text");
+        assert_eq!(focus(&engine), button);
+        assert_eq!(engine.tick(id), Some(FRAME_TIME));
+        settle(&mut engine, id);
+        engine.set_focus(id, false);
+        engine.restore_cut(id, field, &text);
+        assert_eq!(input_text(&engine, id), "texttext");
+        assert_eq!(focus(&engine), None);
+
+        // Neither a button nor an unknown element takes text.
+        engine.restore_cut(id, button.unwrap().as_u64(), &text);
+        engine.restore_cut(id, u64::MAX, &text);
+        engine.remove_view(id);
+        engine.restore_cut(id, field, &text);
+    }
+
+    /// Where a field is scrolled to, after checking that its caret can be seen.
+    fn scrolled_to_caret(engine: &Blitz, id: ViewId, selector: &str) -> f32 {
+        let doc = engine.views.get(id).unwrap().document.as_ref().unwrap();
+        let node = doc.query_selector(selector).unwrap().unwrap();
+        let node = doc.get_node(node).unwrap();
+        let input = node.element_data().unwrap().text_input_data().unwrap();
+        let caret = input.editor.cursor_geometry(1.5).unwrap();
+        let (start, end, visible) = if input.is_multiline {
+            (caret.y0, caret.y1, node.final_layout().content_box_height())
+        } else {
+            (caret.x0, caret.x1, node.final_layout().content_box_width())
+        };
+        let shown = input.scroll_offset..=input.scroll_offset + visible;
+        assert!(shown.contains(&(start as f32)), "{start} not in {shown:?}");
+        assert!(end as f32 <= shown.end() + 0.1, "{end} not in {shown:?}");
+        input.scroll_offset
+    }
+
+    #[test]
+    fn field_scrolls_to_the_caret() {
+        let style = "<style>input,textarea{width:100px;height:40px}</style>";
+        let (mut engine, id) = page(&format!("{style}<input><textarea></textarea>"));
+        for (selector, text) in [
+            ("input", "a long line ".repeat(20)),
+            ("textarea", "line\n".repeat(20)),
+        ] {
+            named(&mut engine, id, Named::Tab, IcedModifiers::empty());
+            settle(&mut engine, id);
+            paste(&mut engine, id, &text);
+            assert!(scrolled_to_caret(&engine, id, selector) > 100.0);
+            settle(&mut engine, id);
+            assert!(scrolled_to_caret(&engine, id, selector) > 100.0);
+
+            shortcut(&mut engine, id, "a");
+            let key = character("x");
+            engine.handle_keyboard_event(id, press(key.clone(), key, IcedModifiers::COMMAND));
+            let Some(ClipboardRequest::Cut(field, text)) = engine.take_clipboard_request(id) else {
+                panic!("nothing was cut");
+            };
+            assert_eq!(scrolled_to_caret(&engine, id, selector), 0.0);
+            engine.set_focus(id, false);
+            engine.restore_cut(id, field, &text);
+            assert!(scrolled_to_caret(&engine, id, selector) > 100.0);
+            engine.set_focus(id, true);
+        }
+    }
+
+    #[test]
+    fn protected_fields() {
+        let tab = |engine: &mut Blitz, id| named(engine, id, Named::Tab, IcedModifiers::empty());
+        for (kind, copied, pasted) in [
+            ("type=password", "", "new"),
+            ("readonly", "copy text", "text"),
+            ("disabled", "copy text", "text"),
+        ] {
+            let (mut engine, id) = page(&format!("<input value=text {kind}>"));
+            tab(&mut engine, id);
+            shortcut(&mut engine, id, "a");
+            assert_eq!(shortcut(&mut engine, id, "c"), copied, "{kind}");
+            let selected = engine.get_selected_text(id).unwrap_or_default();
+            assert_eq!(selected, copied.trim_start_matches("copy "), "{kind}");
+            engine.set_focus(id, false);
+            let selected = engine.get_selected_text(id).unwrap_or_default();
+            assert_eq!(selected, copied.trim_start_matches("copy "), "{kind}");
+            engine.set_focus(id, true);
+            assert_eq!(shortcut(&mut engine, id, "x"), "", "{kind}");
+            named(&mut engine, id, Named::Delete, IcedModifiers::SHIFT);
+            assert_eq!(request(&mut engine, id), "", "{kind}");
+            assert_eq!(input_text(&engine, id), "text", "{kind}");
+            paste(&mut engine, id, "new");
+            assert_eq!(input_text(&engine, id), pasted, "{kind}");
+        }
+    }
+
+    #[test]
+    fn copy_prefers_the_field_with_the_focus() {
+        let none = IcedModifiers::empty();
+        let (mut engine, id) = page(
+            "<style>body{margin:0}</style><p style='margin:0'>some words</p><input value=field>",
+        );
+        let button = mouse::Button::Left;
+        mouse(&mut engine, id, 0.0, mouse::Event::ButtonPressed(button));
+        for x in [10.0, 200.0, 390.0] {
+            mouse(&mut engine, id, x, MOVED);
+        }
+        mouse(&mut engine, id, 390.0, mouse::Event::ButtonReleased(button));
+        assert_eq!(shortcut(&mut engine, id, "x"), "");
+        assert_eq!(shortcut(&mut engine, id, "c"), "copy some words");
+        named(&mut engine, id, Named::Tab, none);
+        assert_eq!(shortcut(&mut engine, id, "c"), "copy some words");
+        shortcut(&mut engine, id, "a");
+        assert_eq!(shortcut(&mut engine, id, "c"), "copy field");
+
+        // A button of the app takes the focus before it asks for the selection.
+        engine.set_focus(id, false);
+        assert_eq!(engine.get_selected_text(id).as_deref(), Some("field"));
+        engine.set_focus(id, true);
+        assert_eq!(shortcut(&mut engine, id, "x"), "cut field");
+        assert_eq!(shortcut(&mut engine, id, "c"), "copy some words");
     }
 
     #[test]

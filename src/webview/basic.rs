@@ -59,6 +59,10 @@ pub enum Action {
     /// The u64 is the navigation epoch — stale results are discarded.
     #[doc(hidden)]
     ImageFetchComplete(ViewId, String, Result<Vec<u8>, String>, bool, u64),
+    /// Internal: carries text from the clipboard to the text field that asked for it.
+    /// The first u64 is the field, the second one the navigation epoch.
+    #[doc(hidden)]
+    Paste(ViewId, u64, u64, common::PastedText),
     /// Internal: carries the window scale factor queried from iced.
     #[doc(hidden)]
     SetScaleFactor(f32),
@@ -96,7 +100,7 @@ where
     url: String,
     on_title_change: Option<Box<dyn Fn(String) -> Message>>,
     title: String,
-    on_copy: Option<Box<dyn Fn(String) -> Message>>,
+    on_copy: common::OnCopy<Message>,
     action_mapper: Option<common::Mapper<Action, Message>>,
     pub(super) loads: common::Loads,
     /// Window scale factor observed by the widget (f32 bits; `0` = unset).
@@ -234,8 +238,13 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
     /// Called with the selected text on Ctrl+C / Cmd+C in a focused view, and on
     /// [`Action::CopySelection`]. The app puts it on the clipboard.
     ///
-    /// Works with litehtml and Blitz. In Blitz it covers the text of the page, not of text fields.
-    /// Servo and CEF use the system clipboard on their own and don't call this.
+    /// Works with litehtml and Blitz. Servo and CEF use the system clipboard on their own and don't
+    /// call this.
+    ///
+    /// In Blitz it also gets what is copied or cut in text fields, except for passwords. Without it,
+    /// the keys write to the clipboard directly in Blitz, and do nothing in litehtml. If that write
+    /// fails, text that was cut goes back into its field. Without [`WebView::on_action`] too, it's
+    /// lost, with a warning in the log.
     pub fn on_copy(mut self, on_copy: impl Fn(String) -> Message + 'static) -> Self {
         self.on_copy = Some(Box::new(on_copy));
         self
@@ -243,8 +252,8 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
 
     /// Provide a mapper from [`Action`] to `Message` so the webview can spawn
     /// async tasks that route back through the iced update loop. **Required**
-    /// for litehtml and Blitz: without it, they load no URLs, and litehtml no
-    /// remote images.
+    /// for litehtml and Blitz: without it, they load no URLs, litehtml no
+    /// remote images, and Blitz doesn't paste.
     ///
     /// With both, a clicked http(s) link arrives here as [`Action::GoToUrl`]. Pass it to `update`
     /// to follow it. Links with other schemes, such as `mailto:`, do nothing.
@@ -305,14 +314,6 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             if let Some(on_title_change) = &self.on_title_change {
                 tasks.push(Task::done(on_title_change(self.title.clone())));
             }
-        }
-    }
-
-    /// Hand the selected text of a view to the app.
-    fn copy_selection(&self, view_id: ViewId) -> Task<Message> {
-        match (&self.on_copy, self.engine.get_selected_text(view_id)) {
-            (Some(on_copy), Some(text)) => Task::done(on_copy(text)),
-            _ => Task::none(),
         }
     }
 
@@ -457,11 +458,15 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             }
             Action::SendKeyboardEvent(event) => {
                 if let Some(view_id) = self.get_current_view_id() {
-                    let copy = common::is_copy(&event);
-                    self.engine.handle_keyboard_event(view_id, event);
-                    if copy {
-                        tasks.push(self.copy_selection(view_id));
-                    }
+                    tasks.push(common::send_key(
+                        &mut self.engine,
+                        &self.loads,
+                        view_id,
+                        event,
+                        &self.on_copy,
+                        &self.action_mapper,
+                        Action::Paste,
+                    ));
                     tasks.push(self.follow_link(view_id));
                 }
             }
@@ -506,7 +511,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             Action::CopySelection => {
                 return self
                     .get_current_view_id()
-                    .map_or_else(Task::none, |view_id| self.copy_selection(view_id));
+                    .map_or_else(Task::none, |view_id| {
+                        common::copy_selection(&self.engine, view_id, &self.on_copy)
+                    });
             }
             Action::FetchComplete(view_id, url, result, epoch) => {
                 if !common::commit(
@@ -532,6 +539,9 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                 );
                 // Don't call request_render here: the next `Update` shows staged images.
                 return Task::batch(tasks);
+            }
+            Action::Paste(view_id, field, epoch, text) => {
+                common::paste(&mut self.engine, &self.loads, view_id, field, epoch, &text);
             }
             Action::SetScaleFactor(f) => {
                 self.set_scale_factor(common::detected_scale(&self.scale_observer, f));

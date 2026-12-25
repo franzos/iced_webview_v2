@@ -36,6 +36,8 @@ struct FakeView {
     clicked: Option<String>,
     selected: Option<String>,
     keys: usize,
+    request: Option<ClipboardRequest>,
+    pasted: Vec<String>,
     scrolled_to: Option<String>,
 }
 
@@ -84,6 +86,17 @@ impl Engine for Fake {
     }
     fn handle_keyboard_event(&mut self, id: ViewId, _: keyboard::Event) {
         self.view(id).keys += 1;
+    }
+    fn take_clipboard_request(&mut self, id: ViewId) -> Option<ClipboardRequest> {
+        self.view(id).request.take()
+    }
+    fn paste(&mut self, id: ViewId, field: u64, text: &str) {
+        self.view(id).pasted.push(format!("{field} {text}"));
+    }
+    fn restore_cut(&mut self, id: ViewId, field: u64, text: &str) {
+        self.view(id)
+            .pasted
+            .push(format!("{field} {text} restored"));
     }
     fn get_selected_text(&self, id: ViewId) -> Option<String> {
         self.views[&id].selected.clone()
@@ -192,7 +205,8 @@ trait Webview: Sized {
     fn refresh(&mut self, id: ViewId) -> Task;
     fn click(&mut self, id: ViewId);
     fn press_key(&mut self, id: ViewId);
-    fn key(&mut self, id: ViewId, event: keyboard::Event);
+    fn key(&mut self, id: ViewId, event: keyboard::Event) -> Task;
+    fn paste(&mut self, id: ViewId, field: u64, epoch: u64, text: PastedText);
     fn copy(&mut self, id: ViewId);
     fn resize(&mut self, size: Size<u32>);
     fn scale(&mut self, factor: f32);
@@ -310,9 +324,12 @@ impl Webview for Basic {
         self.show(id);
         let _ = self.update(basic::Action::SendKeyboardEvent(key_press()));
     }
-    fn key(&mut self, id: ViewId, event: keyboard::Event) {
+    fn key(&mut self, id: ViewId, event: keyboard::Event) -> Task {
         self.show(id);
-        let _ = self.update(basic::Action::SendKeyboardEvent(event));
+        self.update(basic::Action::SendKeyboardEvent(event))
+    }
+    fn paste(&mut self, id: ViewId, field: u64, epoch: u64, text: PastedText) {
+        let _ = self.update(basic::Action::Paste(id, field, epoch, text));
     }
     fn copy(&mut self, id: ViewId) {
         self.show(id);
@@ -415,8 +432,11 @@ impl Webview for Advanced {
     fn press_key(&mut self, id: ViewId) {
         let _ = self.update(advanced::Action::SendKeyboardEvent(id, key_press()));
     }
-    fn key(&mut self, id: ViewId, event: keyboard::Event) {
-        let _ = self.update(advanced::Action::SendKeyboardEvent(id, event));
+    fn key(&mut self, id: ViewId, event: keyboard::Event) -> Task {
+        self.update(advanced::Action::SendKeyboardEvent(id, event))
+    }
+    fn paste(&mut self, id: ViewId, field: u64, epoch: u64, text: PastedText) {
+        let _ = self.update(advanced::Action::Paste(id, field, epoch, text));
     }
     fn copy(&mut self, id: ViewId) {
         let _ = self.update(advanced::Action::CopySelection(id));
@@ -495,6 +515,8 @@ on_both! {
     new_scale_renders_at_once
     observed_scale_wins
     copy_key_copies_once_per_press
+    clipboard_requests_are_answered
+    late_paste_is_dropped
     one_view_has_the_focus
     view_nothing_shows_loses_the_focus
     closed_view_loses_the_focus
@@ -1037,20 +1059,27 @@ fn observed_scale_wins<W: Webview>() {
     assert_eq!(webview.view(id).renders, renders);
 }
 
+use keyboard::key::{Code, Physical};
+
+fn press(
+    character: &str,
+    code: Code,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+) -> keyboard::Event {
+    let key = keyboard::Key::Character(character.into());
+    keyboard::Event::KeyPressed {
+        modified_key: key.clone(),
+        key,
+        physical_key: Physical::Code(code),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat,
+    }
+}
+
 fn copy_key_copies_once_per_press<W: Webview>() {
-    use keyboard::key::{Code, Physical};
-    let press = |character: &str, code, modifiers, repeat| {
-        let key = keyboard::Key::Character(character.into());
-        keyboard::Event::KeyPressed {
-            modified_key: key.clone(),
-            key,
-            physical_key: Physical::Code(code),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat,
-        }
-    };
     let command = keyboard::Modifiers::COMMAND;
     let log = Log::default();
     let mut webview = W::new().with_callbacks(&log);
@@ -1058,25 +1087,109 @@ fn copy_key_copies_once_per_press<W: Webview>() {
     log.lock().unwrap().clear();
     let copies = || std::mem::take(&mut *log.lock().unwrap());
 
-    webview.key(id, press("c", Code::KeyC, command, false));
+    let _ = webview.key(id, press("c", Code::KeyC, command, false));
     assert!(copies().is_empty(), "nothing is selected");
 
     webview.view(id).selected = Some("text".into());
-    webview.key(id, press("c", Code::KeyC, command, false));
-    webview.key(id, press("c", Code::KeyC, command, true));
+    let _ = webview.key(id, press("c", Code::KeyC, command, false));
+    let _ = webview.key(id, press("c", Code::KeyC, command, true));
     assert_eq!(copies(), ["copy text"]);
-    webview.key(id, press("\u{441}", Code::KeyC, command, false));
+    let _ = webview.key(id, press("\u{441}", Code::KeyC, command, false));
     assert_eq!(copies(), ["copy text"], "Cyrillic layout");
-    webview.key(
+    let _ = webview.key(
         id,
         press("c", Code::KeyC, keyboard::Modifiers::empty(), false),
     );
-    webview.key(id, press("v", Code::KeyV, command, false));
+    let _ = webview.key(id, press("v", Code::KeyV, command, false));
     assert!(copies().is_empty());
     assert_eq!(webview.view(id).keys, 6, "the engine gets every key");
 
     webview.copy(id);
     assert_eq!(copies(), ["copy text"]);
+}
+
+fn clipboard_requests_are_answered<W: Webview>() {
+    let copy = || press("c", Code::KeyC, keyboard::Modifiers::COMMAND, false);
+    let requests: [fn() -> ClipboardRequest; 3] = [
+        || ClipboardRequest::Copy("text".into()),
+        || ClipboardRequest::Cut(1, "text".into()),
+        || ClipboardRequest::Paste(1),
+    ];
+    // Whether the app set `on_copy` and `on_action`, and how often iced's clipboard is used.
+    for (on_copy, on_action, expected) in [
+        (true, true, [0, 0, 1]),
+        (true, false, [0, 0, 0]),
+        (false, true, [1, 1, 1]),
+        (false, false, [1, 1, 0]),
+    ] {
+        let log = Log::default();
+        let mut webview = W::new();
+        if on_copy {
+            webview = webview.with_callbacks(&log);
+        }
+        if on_action {
+            webview = webview.with_mapper(&log);
+        }
+        let id = webview.create(html("mail"));
+        webview.view(id).selected = Some("other text".into());
+        log.lock().unwrap().clear();
+        let used = requests.map(|request| {
+            webview.view(id).request = Some(request());
+            webview.key(id, copy()).units()
+        });
+        assert_eq!(used, expected, "{on_copy} {on_action}");
+        let copied = if on_copy { 2 } else { 0 };
+        assert_eq!(log.lock().unwrap()[..], vec!["copy text"; copied]);
+        assert_eq!(webview.view(id).pasted.len(), 0);
+
+        // Only a key gives a page access to the clipboard.
+        webview.view(id).request = Some(ClipboardRequest::Paste(1));
+        webview.click(id);
+        assert_eq!(webview.tick().units(), 0);
+    }
+}
+
+fn late_paste_is_dropped<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let text = || PastedText::from_clipboard("text");
+    let other = webview.create(html("other"));
+    let id = showing_a(&mut webview);
+    let epoch = webview.epoch(id);
+    webview.paste(id, 7, epoch, text());
+    webview.paste(id, 7, epoch, PastedText::restored("cut"));
+    assert_eq!(webview.view(id).pasted, ["7 text", "7 cut restored"]);
+
+    let _ = webview.refresh(id);
+    webview.paste(id, 7, epoch, text());
+    webview.paste(id, 7, epoch, PastedText::restored("cut"));
+    let epoch = webview.epoch(id);
+    webview.page(id, A, "page a", epoch);
+    webview.paste(id, 7, epoch, text());
+    let epoch = webview.epoch(id);
+    let _ = webview.go_to(id, B);
+    webview.paste(id, 7, epoch, text());
+    assert_eq!(webview.view(id).pasted.len(), 2);
+
+    let epoch = webview.epoch(id);
+    webview.close(id);
+    webview.paste(id, 7, epoch, text());
+    assert!(webview.view(other).pasted.is_empty());
+}
+
+#[test]
+fn pasted_text_is_cut_and_never_printed() {
+    // One byte more, so that the limit is inside of an emoji.
+    let long = "a".to_string() + &"\u{1f600}".repeat(1024 * 1024 / 4);
+    let text = PastedText::from_clipboard(&long);
+    assert_eq!(text.text.len(), MAX_PASTE - 3);
+    assert!(long.starts_with(&*text.text));
+
+    let secret = PastedText::from_clipboard("hunter2");
+    let expected = "Paste(1, 2, 3, PastedText(7 bytes))";
+    let printed = format!("{:?}", basic::Action::Paste(1, 2, 3, secret.clone()));
+    assert_eq!(printed, expected);
+    let printed = format!("{:#?}", advanced::Action::Paste(1, 2, 3, secret));
+    assert!(!printed.contains("hunter2"), "{printed}");
 }
 
 /// What the engine was told since the last call.

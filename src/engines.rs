@@ -76,6 +76,16 @@ const FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(16);
 #[cfg(any(feature = "servo", feature = "cef"))]
 const CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What a key press wants from the clipboard. It has no `Debug`, because it holds the user's text.
+#[doc(hidden)]
+pub enum ClipboardRequest {
+    Copy(String),
+    /// The text is gone from this field.
+    Cut(u64, String),
+    /// Text for this field, see [`Engine::paste`].
+    Paste(u64),
+}
+
 /// Trait to handle multiple browser engines
 /// Passing a View id that does not exist is handled gracefully (no-op / defaults)
 pub trait Engine {
@@ -126,6 +136,18 @@ pub trait Engine {
     fn takes_tab(&self) -> bool {
         true
     }
+
+    /// What the last keyboard event wants from the clipboard. Nothing but a key press may cause it.
+    #[doc(hidden)]
+    fn take_clipboard_request(&mut self, _id: ViewId) -> Option<ClipboardRequest> {
+        None
+    }
+    /// Insert text into this field, if it still has the focus.
+    #[doc(hidden)]
+    fn paste(&mut self, _id: ViewId, _field: u64, _text: &str) {}
+    /// Put text that was cut back into its field, wherever the focus is.
+    #[doc(hidden)]
+    fn restore_cut(&mut self, _id: ViewId, _field: u64, _text: &str) {}
 
     /// Go to a specific page type
     fn goto(&mut self, id: ViewId, page_type: PageType);

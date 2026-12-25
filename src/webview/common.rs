@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iced::{keyboard, Size, Task};
+use iced::{clipboard, keyboard, Size, Task};
 use url::Url;
 
-use crate::engines::Engine;
+use crate::engines::{ClipboardRequest, Engine};
 use crate::webview::ON_ACTION_REQUIRED;
 use crate::{PageType, ViewId};
 
@@ -22,6 +22,9 @@ const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// How long an image waits for the others of its page before it's shown.
 const FLUSH_DELAY: Duration = Duration::from_secs(1);
 
+/// Max length of pasted text in bytes. Layout runs on the app's thread.
+const MAX_PASTE: usize = 64 * 1024;
+
 /// Result of loading a page: `(html, css_cache)` on success.
 pub(crate) type FetchHtmlResult = Result<(String, HashMap<String, String>), String>;
 
@@ -31,6 +34,46 @@ pub(crate) type MakePageAction<A> = fn(ViewId, String, FetchHtmlResult, u64) -> 
 /// Constructor for a widget's `ImageFetchComplete` action variant.
 #[cfg(any(feature = "litehtml", feature = "blitz"))]
 pub(crate) type MakeImageAction<A> = fn(ViewId, String, Result<Vec<u8>, String>, bool, u64) -> A;
+
+/// Constructor for a widget's `Paste` action variant.
+pub(crate) type MakePasteAction<A> = fn(ViewId, u64, u64, PastedText) -> A;
+
+/// Text on its way into a text field. `Debug` only prints its length, because apps log actions.
+#[derive(Clone, PartialEq)]
+pub struct PastedText {
+    text: Arc<str>,
+    /// Whether it was cut from the field and the clipboard didn't take it.
+    restored: bool,
+}
+
+impl PastedText {
+    fn from_clipboard(text: &str) -> Self {
+        let end = text.floor_char_boundary(MAX_PASTE);
+        if end < text.len() {
+            log::warn!("iced_webview: pasted {end} of {} bytes", text.len());
+        }
+        Self {
+            text: text[..end].into(),
+            restored: false,
+        }
+    }
+
+    fn restored(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            restored: true,
+        }
+    }
+}
+
+impl std::fmt::Debug for PastedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PastedText({} bytes)", self.text.len())
+    }
+}
+
+/// The app's callback for copied text, set with `on_copy`.
+pub(crate) type OnCopy<Message> = Option<Box<dyn Fn(String) -> Message>>;
 
 /// The app's mapper from actions to its own messages, set with `on_action`.
 pub(crate) type Mapper<A, Message> = Arc<dyn Fn(A) -> Message + Send + Sync>;
@@ -223,6 +266,102 @@ pub(crate) fn is_copy(event: &keyboard::Event) -> bool {
         keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat: false, .. }
             if modifiers.command() && key.to_latin(*physical_key) == Some('c')
     )
+}
+
+/// Hand the selected text of a view to the app.
+pub(crate) fn copy_selection<E, Message>(
+    engine: &E,
+    view_id: ViewId,
+    on_copy: &OnCopy<Message>,
+) -> Task<Message>
+where
+    E: Engine,
+    Message: Send + 'static,
+{
+    match (on_copy, engine.get_selected_text(view_id)) {
+        (Some(on_copy), Some(text)) => Task::done(on_copy(text)),
+        _ => Task::none(),
+    }
+}
+
+/// Send a keyboard event to a view, and do what it wants from the clipboard.
+pub(crate) fn send_key<E, A, Message>(
+    engine: &mut E,
+    loads: &Loads,
+    view_id: ViewId,
+    event: keyboard::Event,
+    on_copy: &OnCopy<Message>,
+    mapper: &Option<Mapper<A, Message>>,
+    make_action: MakePasteAction<A>,
+) -> Task<Message>
+where
+    E: Engine,
+    A: 'static,
+    Message: Send + 'static,
+{
+    let copy = is_copy(&event);
+    engine.handle_keyboard_event(view_id, event);
+    let Some(request) = engine.take_clipboard_request(view_id) else {
+        return if copy {
+            copy_selection(engine, view_id, on_copy)
+        } else {
+            Task::none()
+        };
+    };
+    let epoch = loads.get(&view_id).map_or(0, |load| load.epoch);
+    let (text, cut_from) = match request {
+        ClipboardRequest::Copy(text) => (text, None),
+        ClipboardRequest::Cut(field, text) => (text, Some(field)),
+        ClipboardRequest::Paste(field) => {
+            let Some(mapper) = mapper.clone() else {
+                log::error!("{ON_ACTION_REQUIRED}");
+                return Task::none();
+            };
+            return clipboard::read_text().then(move |text| match text {
+                Ok(text) => {
+                    let text = PastedText::from_clipboard(&text);
+                    Task::done(mapper(make_action(view_id, field, epoch, text)))
+                }
+                Err(_) => Task::none(),
+            });
+        }
+    };
+    if let Some(on_copy) = on_copy {
+        return Task::done(on_copy(text));
+    }
+
+    let restore = cut_from.zip(mapper.clone()).map(|(field, mapper)| {
+        let text = PastedText::restored(&text);
+        move || mapper(make_action(view_id, field, epoch, text.clone()))
+    });
+    clipboard::write(text).then(move |result| {
+        if result.is_ok() {
+            return Task::none();
+        }
+        log::warn!("iced_webview: the clipboard didn't take the text");
+        restore
+            .as_ref()
+            .map_or_else(Task::none, |restore| Task::done(restore()))
+    })
+}
+
+/// Insert the text into its field, unless the view was closed or has started another load since.
+pub(crate) fn paste<E: Engine>(
+    engine: &mut E,
+    loads: &Loads,
+    view_id: ViewId,
+    field: u64,
+    epoch: u64,
+    text: &PastedText,
+) {
+    if loads.get(&view_id).is_none_or(|load| load.epoch != epoch) {
+        return;
+    }
+    if text.restored {
+        engine.restore_cut(view_id, field, &text.text);
+    } else {
+        engine.paste(view_id, field, &text.text);
+    }
 }
 
 /// Take the link clicked in a view. Scrolls to it if it's on the same page, otherwise

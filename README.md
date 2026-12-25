@@ -137,7 +137,8 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 
 - **Focus** - a click in the view gives it the keyboard. A click elsewhere takes it away, and so does `operation::focus` for another widget. The view has no id, but `focus_next` and `focus_previous` reach it. In Blitz, Servo and CEF, Tab then stays inside the page. litehtml only knows Ctrl+C / Cmd+C, which copies, and Tab leaves the view.
 - **Links** - with litehtml and Blitz, a clicked http(s) link arrives in `on_action` as `Action::GoToUrl`. Pass it to `update` to follow it, or handle it yourself. Servo and CEF follow links on their own, except for links to a new window (`target=_blank`, a middle click, `window.open()`), which arrive in `on_action` too. Without `on_action`, those open in the same view.
-- **Copying** - with litehtml and Blitz, `on_copy` gets the selected text and the app puts it on the clipboard. Servo and CEF use the system clipboard on their own.
+- **Copying** - with litehtml and Blitz, `on_copy` gets the selected text and the app puts it on the clipboard. In Blitz it also gets what is copied or cut in text fields, and without it, Blitz writes to the clipboard directly. Servo and CEF use the system clipboard on their own.
+- **Pasting** - Blitz pastes into text fields if `on_action` is set. Servo and CEF paste on their own.
 
 ### Untrusted HTML
 
@@ -215,7 +216,7 @@ cargo run --example webview --no-default-features --features blitz
 
 - **No JavaScript, no history, no iframes** - and it's still in beta.
 - **No floats** - `float: left` and `float: right` are ignored.
-- **Clipboard** - pasting and cutting do nothing. `on_copy` gets the text selected on the page, not in text fields.
+- **Clipboard** - copy, cut and paste work in text fields, but there is no undo. Passwords can't be copied or cut. A paste is limited to 64 KB, and dropped if the field loses the focus before the clipboard answers.
 - **Keyboard** - typing and Tab work, but keys don't scroll the page.
 - **Forms** - a form with `method=get` is followed like a link. Others do nothing.
 - **SVG** - an SVG with images in `data:` URLs isn't shown, nor is a compressed one.
@@ -273,8 +274,8 @@ cargo run --example webview --no-default-features --features blitz
 | **Tables** | Yes | Yes | Yes | Yes |
 | **`:hover` styles** | Yes | No | Yes | Yes |
 | **Text input** | Yes | No | Yes | Yes |
-| **Copy** | `on_copy` | `on_copy` | System clipboard | System clipboard |
-| **Paste** | No | No | Yes | Yes |
+| **Copy** | `on_copy` or system clipboard | `on_copy` | System clipboard | System clipboard |
+| **Paste** | Yes, with `on_action` | No | Yes | Yes |
 | **Link clicks** | `on_action` | `on_action` | Followed by the engine, `_blank` in `on_action` | Followed by the engine, `_blank` in `on_action` |
 | **History** | No | No | Yes | Yes |
 | **Remote content switch** | Yes | Yes | Yes | No |

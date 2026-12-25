@@ -18,4 +18,4 @@ pub(crate) mod widget;
 #[cfg(any(feature = "servo", feature = "cef", feature = "blitz"))]
 pub(crate) mod shader_widget;
 
-pub(crate) const ON_ACTION_REQUIRED: &str = "iced_webview: .on_action() is required for URL navigation and image loading when the engine does not handle URLs natively. Call .on_action(Message::YourVariant) on your WebView builder.";
+pub(crate) const ON_ACTION_REQUIRED: &str = "iced_webview: .on_action() is required for URL navigation, image loading and pasting when the engine does not handle URLs natively. Call .on_action(Message::YourVariant) on your WebView builder.";
