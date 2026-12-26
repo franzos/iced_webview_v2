@@ -4761,9 +4761,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litehtml"
-version = "0.2.8"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f39b3581d11454c70075ab7a5f6b8a8669c300be66d39a7f54c2baeffa9a5cf"
+checksum = "c22ad70c504c57adadca0531f0559666db24e9ae6e383cbc49cabcb005968b0e"
 dependencies = [
  "base64 0.23.1",
  "cosmic-text 0.19.0 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -4778,9 +4778,9 @@ dependencies = [
 
 [[package]]
 name = "litehtml-sys"
-version = "0.2.7"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab1a25bf530060c91b8453316b0269bbeef03f70f0fca512f418f1e4419db6a8"
+checksum = "9ee6801834ed8d6152b468867f984dfa8c81726ec5cb0d007adb01f692ca04c7"
 dependencies = [
  "cc",
  "diffy",

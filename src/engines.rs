@@ -125,7 +125,7 @@ pub trait Engine {
     fn handle_keyboard_event(&mut self, id: ViewId, event: keyboard::Event);
     /// lets the engine handle mouse events
     fn handle_mouse_event(&mut self, id: ViewId, point: Point, event: mouse::Event);
-    /// Handles scrolling on view
+    /// Scrolls a view. litehtml first tries the element at the last cursor position.
     fn scroll(&mut self, id: ViewId, delta: mouse::ScrollDelta);
 
     /// Tell a view that it gained or lost the keyboard focus.
@@ -165,7 +165,8 @@ pub trait Engine {
     /// Gets current cursor status from view
     fn get_cursor(&self, id: ViewId) -> Interaction;
     /// Gets the frame drawn on the CPU. Blitz draws on the GPU and returns a 1x1 image. In litehtml
-    /// it's the whole page without its `:hover` and `:active` styles.
+    /// it's the whole page without its `:hover` and `:active` styles, and without what scrolled in it
+    /// since it was drawn.
     fn get_view(&self, id: ViewId) -> &ImageInfo;
 
     /// Rows that cover the ones of `get_view()`, each image with its first row. It has the width of

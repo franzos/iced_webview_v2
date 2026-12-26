@@ -139,6 +139,46 @@ const CASES: &[Case] = &[
         fixed: true,
         run: || assert_hovers("p:nth-child(2n+1),"),
     },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml 100000 panes",
+        fixed: true,
+        run: || {
+            let pane = "<div style='overflow:auto;height:9px'><p>x</div>";
+            assert_wheels(&pane.repeat(100_000));
+        },
+    },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml nested panes",
+        fixed: true,
+        run: || {
+            let pane = "<div style='overflow:auto;height:1000px;width:3000px'>";
+            assert_wheels(&(pane.repeat(500) + &"<p>x".repeat(10_000)));
+        },
+    },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml long pane",
+        fixed: true,
+        run: || {
+            let pane =
+                "<div style='overflow:auto;height:100vh'><p style='width:9e9px;height:9e9px'>";
+            assert_wheels(&(pane.to_string() + &"<p>x".repeat(100_000)));
+        },
+    },
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml placed panes",
+        fixed: true,
+        run: || {
+            let style =
+                "<style>div{overflow:auto;height:90px;width:500px} b{position:fixed;overflow:auto;\
+                         height:50px;width:50px;top:20px} i{float:left;height:500px}</style>";
+            let row = "<tr><td><div><i>x</i><b><p>x<p>x<p>x</b>".to_string() + &"<p>x".repeat(20);
+            assert_wheels(&format!("{style}<table>{}", row.repeat(2000)));
+        },
+    },
     // Without a base URL, neither resource has an address.
     #[cfg(feature = "blitz")]
     Case {
@@ -1209,6 +1249,47 @@ fn move_mouse(engine: &mut iced_webview::Litehtml, id: ViewId, y: f32) {
     let position = iced::Point::new(9.0, y);
     let moved = iced::mouse::Event::CursorMoved { position };
     engine.handle_mouse_event(id, position, moved);
+}
+
+/// Turns the wheel all over a page with 8 images, one of which arrives now and then.
+#[cfg(feature = "litehtml")]
+fn assert_wheels(html: &str) {
+    use iced::mouse::{Event, ScrollDelta};
+    // 1x1 pixel.
+    let gif =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let images: String = (0..8).map(|i| format!("<img src='{i}'>")).collect();
+    let (mut engine, id) = render::<iced_webview::Litehtml>(&(images + html), 2.0);
+    let images = engine.take_pending_images();
+    let mut painted = false;
+    for step in 0..48u8 {
+        let (x, y) = (f32::from(step % 5) * 90.0 + 9.0, f32::from(step) * 11.0);
+        move_mouse(&mut engine, id, y);
+        let delta = match step % 6 {
+            0 => ScrollDelta::Lines {
+                x: f32::NAN,
+                y: f32::INFINITY,
+            },
+            1 => ScrollDelta::Pixels { x: -50.0, y: 0.0 },
+            2 => ScrollDelta::Pixels { x: 9.0, y: 30.0 },
+            _ => ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        };
+        engine.handle_mouse_event(id, iced::Point::new(x, y), Event::WheelScrolled { delta });
+        if let Some((_, src, ..)) = images.get(usize::from(step) / 6).filter(|_| step % 6 == 5) {
+            engine.load_image_from_bytes(id, src, gif, false);
+            engine.flush_staged_images(id, Size::new(1920, 1080));
+        }
+        assert!(engine.get_scroll_y(id).is_finite());
+        let rows = engine.get_patch(id).iter().map(|(_, rows)| {
+            assert!(rows.image_width() * rows.image_height() * 4 < 2 << 20);
+            rows.image_height()
+        });
+        let rows = rows.sum::<u32>();
+        assert!(rows <= 2 * 1082, "{rows} rows");
+        painted |= rows > 0;
+    }
+    assert!(painted);
+    assert_peak(1000);
 }
 
 fn assert_height(height: f32, min: f32, max: f32) {

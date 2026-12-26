@@ -23,7 +23,7 @@ A library to embed web views in iced applications, with a choice of four engines
 | 0.14                             | `main`, 0.0.9 to 0.1.x   |
 | 0.13                             | 0.0.5                    |
 
-The `next` branch uses litehtml 0.2.8, Blitz `0.3.0-beta.7`, Servo 0.9 and CEF 156. All four build together. It isn't on crates.io, because iced `master` is a git dependency.
+The `next` branch uses litehtml 0.2.9, Blitz `0.3.0-beta.7`, Servo 0.9 and CEF 156. All four build together. It isn't on crates.io, because iced `master` is a git dependency.
 
 ## Usage
 
@@ -159,7 +159,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 
 ### Rendering
 
-- **litehtml** draws the whole page on the CPU and shows it as an iced image, with hover styles in a second one on top. It also works with iced's software renderer.
+- **litehtml** draws the whole page on the CPU and shows it as an iced image, with hover styles and scrolled elements in a second one on top. It also works with iced's software renderer.
 - **Blitz** draws the visible part with Vello on iced's own `wgpu` device, straight into a texture.
 - **Servo** and **CEF** draw on the CPU, and new frames are uploaded to a texture.
 
@@ -234,7 +234,7 @@ cargo run --example webview --no-default-features --features blitz
 - **Limited CSS** - flexbox, but no grid and no `calc()`. Works well for table-based layouts and simple pages.
 - **Stylesheets** - `<link>` works for `PageType::Url`, and so does `@import` in those files. `PageType::Html` only gets its own `<style>`.
 - **Hover styles** - `:hover` and `:active` change colors, backgrounds and borders, but not the layout: larger or bold text can be cut off, and an element with `display: none` doesn't appear, so menus stay closed. Scrolling the page removes them until the mouse moves.
-- **Scrolling** - only the page scrolls, not elements with `overflow: auto`.
+- **Scrolling** - the wheel scrolls elements with `overflow: auto` or `overflow: scroll`, and the page once they are at their end. `overflow-x` and `overflow-y` on their own have no effect, and there are no scrollbars. A refresh, a new size and a new scale factor put the elements back to their start. A link to a `#fragment` only scrolls the page.
 
 ### Servo
 
