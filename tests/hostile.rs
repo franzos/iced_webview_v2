@@ -742,7 +742,8 @@ fn servo_links() {
 /// Answers with the path as the title. `/hang` never gets an answer, `/slow` one after 900 ms.
 ///
 /// A page navigates to `go` again and again. With `post` it sends a form there after a click, or
-/// again and again with `busy`, which is how long its scripts then keep running.
+/// again and again with `busy`, which is how long its scripts then keep running. With `frames` three
+/// frames send forms to the page, which keeps its scripts running as well.
 #[cfg(all(feature = "servo", target_os = "linux"))]
 struct Site {
     address: String,
@@ -797,6 +798,15 @@ impl Site {
                                 const end = Date.now() + +busy; while (Date.now() < end); }, 2) }, 9);\
                                 else if (query.has('post')) onclick = event => {\
                                 event.preventDefault(); form.submit() };\
+                                const wait = time => { const end = Date.now() + time;\
+                                while (Date.now() < end); };\
+                                if (query.has('frames')) { for (let i = 0; i < 3; i++) {\
+                                const frame = document.body.appendChild(document.createElement('iframe'));\
+                                frame.src = 'data:text/html,' + encodeURIComponent('<form method=post action=\"'\
+                                + location.href + '\"><input name=a value=b></form><script>\
+                                setInterval(() => document.forms[0].submit(), 5)<\\/script>') }\
+                                setTimeout(() => setInterval(() => { wait(600);\
+                                history.replaceState(null, '', location.href); wait(50) }, 9), 500) }\
                                 document.title = location.pathname + ' ' + \
                                 [innerWidth, devicePixelRatio, document.hasFocus()]</script>";
                     let _ = write!(
@@ -1088,6 +1098,35 @@ fn servo_refresh() {
             site.shows(&mut engine, id, &other);
         }
         assert_eq!(site.count(&format!("POST {path}")), 0, "{path}");
+        engine.remove_view(id);
+    }
+
+    // Forms of several frames that wait for the page, which tells its own URL again meanwhile.
+    for (index, refreshes) in [1, 2, 3, 3].into_iter().enumerate() {
+        let (start, path) = (format!("/start-{index}"), format!("/framed-{index}?frames"));
+        let id = engine.new_view(SIZE, Some(site.page(&start)));
+        site.shows(&mut engine, id, &start);
+        engine.goto(id, site.page(&path));
+        wait(&mut engine, &path, 1);
+        run(&mut engine, 1500);
+        for _ in 0..refreshes {
+            thread::sleep(Duration::from_millis(30));
+            engine.refresh(id);
+            run(&mut engine, 50);
+        }
+        if index == 3 {
+            engine.goto(id, site.page(&path));
+        }
+        wait(&mut engine, &path, 2);
+        run(&mut engine, 1500);
+        assert_eq!(site.count(&format!("POST {path}")), 0, "{path}");
+        // The view has kept its history.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !engine.get_url(id).ends_with(&start) {
+            assert!(Instant::now() < end, "{path} started a new history");
+            engine.go_back(id);
+            run(&mut engine, 300);
+        }
         engine.remove_view(id);
     }
 

@@ -177,12 +177,16 @@ impl DelegateState {
             return true;
         }
         let approved = take(&self.approved);
-        if !is_get && !approved && !self.remote.get() && take(&self.reloading) {
+        if !is_get && !approved && !self.remote.get() {
             // The form took the place of the refresh.
-            if is_requested && self.retry.get().is_none() {
-                self.retry.set(Some(Retry::new()));
+            if is_requested {
+                self.strays.set(0);
+                if self.retry.get().is_none() {
+                    self.retry.set(Some(Retry::new()));
+                }
             }
-            return false;
+            // Going back can send a form again.
+            return !is_requested && !is_in(&self.reloading, url) && self.moved.take();
         }
         let requested = take(&self.requested);
         if requested {
@@ -237,6 +241,7 @@ impl WebViewDelegate for ViewDelegate {
             self.state.clicked.set(None);
             self.state.superseded.take();
             self.state.refreshed.take();
+            self.state.reloading.take();
             self.state.arrived.set(true);
             if is_in(&self.state.requested, &url) {
                 self.state.retry.set(None);
@@ -451,7 +456,8 @@ struct ServoView {
 /// - Loading or refreshing a page after turning it on starts a new history for that view. A link
 ///   followed before that leads to a page without remote content.
 /// - A refresh always requests the page with GET, so one that a form led to is requested without the
-///   form's data.
+///   form's data. A page can make a refresh do nothing, for example with a frame that goes to the
+///   page's URL first. Another refresh can work.
 /// - After it has been off once, `navigator.sendBeacon` stays blocked, because Servo doesn't tell
 ///   which page uses it.
 ///
@@ -717,15 +723,16 @@ impl Engine for Servo {
             // Drain delegate state
             let state = &view.delegate_state;
             let arrived = state.arrived.take();
-            if let (Some(mut retry), Some(page)) = (state.retry.get(), &view.pending) {
+            let requested = state.requested.borrow().clone();
+            if let Some((mut retry, page)) = state.retry.get().zip(requested) {
                 let is_due = retry.sent.elapsed() >= RETRY_INTERVAL;
                 let is_late = retry.sent > retry.since && retry.since.elapsed() >= RETRY_TIME;
                 let has_strays = state.strays.get() >= RETRY_STRAYS;
                 if has_strays || is_due && is_late && !arrived {
-                    stuck.push((id, page.clone(), state.remote.get()));
+                    stuck.push((id, page, state.remote.get()));
                 } else if is_due || arrived {
                     // Servo drops it again while a page is loading, this one included.
-                    view.webview.load(page.clone());
+                    view.webview.load(page);
                     retry.sent = Instant::now();
                 }
                 state.retry.set(Some(retry));
@@ -963,8 +970,7 @@ impl Engine for Servo {
             }
             if let Some(url) = view.webview.url() {
                 *view.delegate_state.refreshed.borrow_mut() = Some(url.clone());
-                *view.delegate_state.requested.borrow_mut() = Some(url.clone());
-                view.pending = Some(url);
+                *view.delegate_state.requested.borrow_mut() = Some(url);
                 view.webview.reload();
             }
         }

@@ -244,7 +244,7 @@ cargo run --example webview --no-default-features --features blitz
 - **Slow pages** - a page asked for while another one is loading shows after that one. If that takes more than two seconds, it replaces the first page and starts a new history for the view.
 - **Popups** - `window.open()` and links with `target=_blank` open no window, `on_action` gets their URL. That takes a click or Enter in the last two seconds, which a script can use too, and one click gives one link at most. A form that uses POST arrives as a plain URL.
 - **Local files** - pages can't load or navigate to `file:` URLs, unless the app opened a `file:` URL itself.
-- **Remote content off** - nothing is loaded over the network but the page itself, and a page can only request another one after a click or Enter in it. A refresh doesn't send a form again, it requests the address without the form's data. Turning it back on starts a new history for a view with its next page or refresh, and `navigator.sendBeacon` stays blocked.
+- **Remote content off** - nothing is loaded over the network but the page itself, and a page can only request another one after a click or Enter in it. A refresh doesn't send a form again, it requests the address without the form's data. A page can make a refresh do nothing, and another one can work. Turning it back on starts a new history for a view with its next page or refresh, and `navigator.sendBeacon` stays blocked.
 - **Text selection** - `get_selected_text()` returns `None`, because Servo has no API for it.
 
 ### CEF
