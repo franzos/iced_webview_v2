@@ -64,7 +64,7 @@ impl fmt::Debug for PageType {
                 let url = without_credentials(url.clone());
                 f.debug_tuple("Url").field(&url).finish()
             }
-            Self::Html(html) => f.debug_tuple("Html").field(html).finish(),
+            Self::Html(html) => f.debug_tuple("Html").field(&html.len()).finish(),
         }
     }
 }

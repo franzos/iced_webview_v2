@@ -191,7 +191,7 @@ pub(crate) fn without_credentials(url: String) -> String {
 }
 
 /// `Debug` for a variant of an `Action`. Apps log actions, so addresses have to pass through
-/// [`without_credentials`].
+/// [`without_credentials`] and key events through [`key_event_kind`].
 pub(crate) fn debug_action(
     f: &mut fmt::Formatter<'_>,
     name: &str,
@@ -202,6 +202,15 @@ pub(crate) fn debug_action(
         tuple.field(field);
     }
     tuple.finish()
+}
+
+/// What `Debug` shows of a key event, which can be a part of a password.
+pub(crate) fn key_event_kind(event: &keyboard::Event) -> &'static str {
+    match event {
+        keyboard::Event::KeyPressed { .. } => "pressed",
+        keyboard::Event::KeyReleased { .. } => "released",
+        keyboard::Event::ModifiersChanged(_) => "modifiers",
+    }
 }
 
 /// Where a clicked anchor should take the view.

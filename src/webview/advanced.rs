@@ -76,7 +76,9 @@ impl fmt::Debug for Action {
                 print("GoToUrl", &[id, &url])
             }
             Self::Refresh(id) => print("Refresh", &[id]),
-            Self::SendKeyboardEvent(id, event) => print("SendKeyboardEvent", &[id, event]),
+            Self::SendKeyboardEvent(id, event) => {
+                print("SendKeyboardEvent", &[id, &common::key_event_kind(event)])
+            }
             Self::SendMouseEvent(id, event, point) => print("SendMouseEvent", &[id, event, point]),
             Self::Update(id) => print("Update", &[id]),
             Self::UpdateAll => print("UpdateAll", &[]),

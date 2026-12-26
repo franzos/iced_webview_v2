@@ -27,7 +27,7 @@
 - litehtml: stylesheets limited to 1 MB, down from 5 MB; images to 64 MB per page
 - litehtml: stylesheets limited to 4 MB per page, and one that is linked twice counts twice
 - A tap outside of a page takes the keyboard from it, so text typed elsewhere no longer reaches it
-- Log lines, error pages and `Debug` of the actions show addresses without credentials
+- Log lines, error pages and `Debug` of the actions show addresses without credentials, and `Debug` no typed keys and no page content
 - litehtml 0.2.8: hostile CSS no longer crashes the app or freezes it for minutes
 - litehtml: bounded memory for pages with many images and for tall pages; deeply nested and malformed pages no longer hang or crash
 - litehtml: credentials in image and stylesheet addresses only go to the page's own origin

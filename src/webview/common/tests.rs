@@ -1225,6 +1225,14 @@ fn printed_actions_have_no_credentials() {
     let url = "https://me:hunter2@a.example/x";
     let parsed = Url::parse(url).unwrap();
     let html = "<a href='https://me:hunter2@a.example/'>".to_string();
+    let modifiers = keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT);
+    let released = keyboard::Event::KeyReleased {
+        key: keyboard::Key::Character("h".into()),
+        modified_key: keyboard::Key::Character("h".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyH),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+    };
     let css = HashMap::from([(url.to_string(), String::new())]);
     macro_rules! printed {
         ($webview:ident, $go_to_url:expr) => {{
@@ -1232,6 +1240,7 @@ fn printed_actions_have_no_credentials() {
             [
                 $go_to_url,
                 Action::CreateView(PageType::Url(url.into())),
+                Action::CreateView(PageType::Html(html.clone())),
                 Action::FetchComplete(1, url.into(), Ok((html.clone(), css.clone())), 2),
                 Action::FetchComplete(1, url.into(), Err("timed out".into()), 2),
                 Action::ImageFetchComplete(1, url.into(), Ok(b"image".to_vec()), true, 2),
@@ -1244,6 +1253,7 @@ fn printed_actions_have_no_credentials() {
     }
     let rest = [
         "CreateView(Url(\"https://a.example/x\"))",
+        "CreateView(Html(40))",
         "FetchComplete(1, \"https://a.example/x\", Ok(40), 2)",
         "FetchComplete(1, \"https://a.example/x\", Err(\"timed out\"), 2)",
         "ImageFetchComplete(1, \"https://a.example/x\", Ok(5), true, 2)",
@@ -1254,6 +1264,23 @@ fn printed_actions_have_no_credentials() {
     let advanced = printed!(advanced, Action::GoToUrl(7, parsed.clone()));
     assert_eq!(advanced[0], "GoToUrl(7, \"https://a.example/x\")");
     assert_eq!(advanced[1..], rest);
+    for (event, basic, advanced) in [
+        (
+            released,
+            "SendKeyboardEvent(\"released\")",
+            "SendKeyboardEvent(7, \"released\")",
+        ),
+        (
+            modifiers,
+            "SendKeyboardEvent(\"modifiers\")",
+            "SendKeyboardEvent(7, \"modifiers\")",
+        ),
+    ] {
+        let action = basic::Action::SendKeyboardEvent(event.clone());
+        assert_eq!(format!("{action:?}"), basic);
+        let action = advanced::Action::SendKeyboardEvent(7, event);
+        assert_eq!(format!("{action:?}"), advanced);
+    }
 }
 
 /// What the engine was told since the last call.
