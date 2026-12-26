@@ -380,6 +380,9 @@ pub(super) mod tests {
         let hanging: Vec<_> = (0..MAX_PARALLEL)
             .map(|_| start(&provider, Request::get(server.clone())))
             .collect();
+        while provider.slots.available_permits() > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let image = start(&provider, Request::get(ok.clone()));
         let sheet = start(&provider, css(&ok));
         assert_eq!(finish(ok.as_str(), sheet).unwrap(), b"x");
