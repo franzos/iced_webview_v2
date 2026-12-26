@@ -124,6 +124,7 @@ where
     title: String,
     on_copy: Option<Box<dyn Fn(String) -> Message>>,
     action_mapper: Option<common::Mapper<Action, Message>>,
+    max_page_size: usize,
     pub(super) loads: common::Loads,
     /// Window scale factor observed by the shader pipeline (f32 bits; `0` = unset).
     pub(super) scale_observer: Arc<AtomicU32>,
@@ -170,6 +171,7 @@ impl<Engine: engines::Engine, Message: Send + Clone + 'static> WebView<Engine, M
             title: String::new(),
             on_copy: None,
             action_mapper: None,
+            max_page_size: common::MAX_PAGE_SIZE,
             loads: common::Loads::new(),
             scale_observer: Arc::new(AtomicU32::new(0)),
         }
@@ -216,6 +218,15 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
             common::block_remote(&mut self.loads);
         }
         self.engine.set_remote_content(enabled)
+    }
+
+    /// Set the largest page to load from a URL, in bytes. The default is 2 MB, a larger page shows an
+    /// error.
+    ///
+    /// It applies to pages requested afterwards with litehtml and Blitz. Servo and CEF have no limit.
+    /// Layout blocks the app, for longer the larger a page is, so raise it only for pages you trust.
+    pub fn set_max_page_size(&mut self, bytes: usize) {
+        self.max_page_size = bytes;
     }
 
     fn query_scale_factor(&self) -> Task<Message> {
@@ -419,6 +430,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                     &mut self.loads,
                     self.view_size,
                     page_type,
+                    self.max_page_size,
                     &self.action_mapper,
                     Action::FetchComplete,
                 );
@@ -447,6 +459,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                         &mut self.loads,
                         view_id,
                         url.into(),
+                        self.max_page_size,
                         &self.action_mapper,
                         Action::FetchComplete,
                     ));
@@ -458,6 +471,7 @@ impl<Engine: engines::Engine + Default, Message: Send + Clone + 'static> WebView
                         &mut self.engine,
                         &mut self.loads,
                         view_id,
+                        self.max_page_size,
                         &self.action_mapper,
                         Action::FetchComplete,
                     ));

@@ -15,6 +15,9 @@ use crate::engines::Engine;
 use crate::webview::ON_ACTION_REQUIRED;
 use crate::{PageType, ViewId};
 
+/// The default for `set_max_page_size`.
+pub(crate) const MAX_PAGE_SIZE: usize = 2 * 1024 * 1024;
+
 /// Max number of images to request per page.
 #[cfg(any(feature = "litehtml", feature = "blitz"))]
 const MAX_IMAGES: usize = 128;
@@ -227,6 +230,7 @@ pub(crate) fn create_view<E, A, Message>(
     loads: &mut Loads,
     size: Size<u32>,
     page: PageType,
+    max_page_size: usize,
     mapper: &Option<Mapper<A, Message>>,
     make_action: MakePageAction<A>,
 ) -> (ViewId, Task<Message>)
@@ -239,7 +243,7 @@ where
         PageType::Url(url) if !engine.handles_urls() => {
             let id = engine.new_view(size, None);
             loads.insert(id, Load::new(0, engine.prefetches_css()));
-            let task = navigate(engine, loads, id, url, mapper, make_action);
+            let task = navigate(engine, loads, id, url, max_page_size, mapper, make_action);
             (id, task)
         }
         page => {
@@ -257,6 +261,7 @@ pub(crate) fn navigate<E, A, Message>(
     loads: &mut Loads,
     view_id: ViewId,
     url: String,
+    max_page_size: usize,
     mapper: &Option<Mapper<A, Message>>,
     make_action: MakePageAction<A>,
 ) -> Task<Message>
@@ -286,13 +291,13 @@ where
         let epoch = load.epoch;
         let mapper = mapper.clone();
         return Task::perform(
-            crate::fetch::fetch_html(url, remote),
+            crate::fetch::fetch_html(url, remote, max_page_size),
             move |(url, result)| mapper(make_action(view_id, url, result, epoch)),
         );
     }
 
     #[cfg(not(any(feature = "litehtml", feature = "blitz")))]
-    let _ = (mapper, make_action);
+    let _ = (max_page_size, mapper, make_action);
 
     log::error!("{ON_ACTION_REQUIRED}");
     Task::none()
@@ -303,6 +308,7 @@ pub(crate) fn refresh<E, A, Message>(
     engine: &mut E,
     loads: &mut Loads,
     view_id: ViewId,
+    max_page_size: usize,
     mapper: &Option<Mapper<A, Message>>,
     make_action: MakePageAction<A>,
 ) -> Task<Message>
@@ -320,7 +326,15 @@ where
         (is_http && !engine.handles_urls()).then_some(url)
     });
     if let Some(url) = url {
-        return navigate(engine, loads, view_id, url, mapper, make_action);
+        return navigate(
+            engine,
+            loads,
+            view_id,
+            url,
+            max_page_size,
+            mapper,
+            make_action,
+        );
     }
     load.restart(engine.prefetches_css());
     engine.refresh(view_id);

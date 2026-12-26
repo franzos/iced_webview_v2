@@ -5,7 +5,7 @@
 0.1.13 didn't reach crates.io, so its changes ship here as well.
 
 ### Security
-- Pages limited to 2 MB, down from 10 MB (litehtml, Blitz)
+- Pages limited to 2 MB by default, down from 10 MB (litehtml, Blitz)
 - litehtml: stylesheets limited to 1 MB, down from 5 MB; images to 64 MB per page
 - litehtml: stylesheets limited to 4 MB per page, and one that is linked twice counts twice
 - A tap outside of a page takes the keyboard from it, so text typed elsewhere no longer reaches it
@@ -17,6 +17,7 @@
 
 ### Added
 - `set_remote_content`: switch for remote images and stylesheets (litehtml only)
+- `set_max_page_size`: size limit for pages from a URL (litehtml, Blitz)
 - `subscription()` for litehtml; an idle page causes no redraws
 - litehtml: `data:` images
 

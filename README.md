@@ -124,6 +124,7 @@ Use `PageType::Url` to load a URL, or `PageType::Html` to render a raw HTML stri
 - **Links** - with litehtml and Blitz, a clicked link arrives in `on_action` as `Action::GoToUrl`. Pass it to `update` to follow it, or handle it yourself.
 - **Keyboard** - the view gets keys after a click into it, until a click elsewhere.
 - **Remote content** - `set_remote_content(false)` keeps a page from loading images and stylesheets, so a mail can't report that it was opened. Only litehtml enforces it, the other engines return `false`.
+- **Page size** - with litehtml and Blitz, a page from a URL can have 2 MB. `set_max_page_size` changes that. Raise it only for pages you trust, because a large one can block the app.
 
 ### Basic vs Advanced WebView
 
