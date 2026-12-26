@@ -73,8 +73,8 @@
 //!   Both follow other links on their own, and [`WebView::on_url_change`] reports them afterwards.
 //! - Servo and CEF run scripts. Servo has no sandbox.
 //!
-//! litehtml and Blitz refuse pages over 2 MB, stylesheets over 1 MB and images over 10 MB, and give
-//! up after 30 seconds.
+//! litehtml and Blitz refuse pages over 2 MB (`set_max_page_size` changes that), stylesheets over
+//! 1 MB and images over 10 MB, and give up after 30 seconds.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iced::widget::image;

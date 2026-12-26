@@ -15,7 +15,6 @@ use reqwest::header::{HeaderMap, CONTENT_TYPE};
 use reqwest::StatusCode;
 use url::Url;
 
-const MAX_PAGE_SIZE: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_CSS_SIZE: usize = 1024 * 1024;
 /// Max size of all stylesheets of a page together. GitHub has 2.6 MB. litehtml takes 80 MB of
 /// memory for 1 MB of selectors.
@@ -147,8 +146,9 @@ pub(crate) fn has_foreign_credentials(url: &Url, page: Option<&Url>) -> bool {
 pub(crate) async fn fetch_html(
     page_url: String,
     css: bool,
+    max_size: usize,
 ) -> (String, Result<(String, HashMap<String, String>), String>) {
-    match load_page(&page_url, css, Instant::now() + LOAD_TIME).await {
+    match load_page(&page_url, css, max_size, Instant::now() + LOAD_TIME).await {
         Ok((url, html, css_cache)) => (url.into(), Ok((html, css_cache))),
         Err(e) => (page_url, Err(e)),
     }
@@ -157,10 +157,11 @@ pub(crate) async fn fetch_html(
 async fn load_page(
     page_url: &str,
     css: bool,
+    max_size: usize,
     deadline: Instant,
 ) -> Result<(Url, String, HashMap<String, String>), String> {
     let requested = Url::parse(page_url).map_err(|e| e.to_string())?;
-    let body = fetch(requested, HeaderMap::new(), MAX_PAGE_SIZE, None, deadline).await?;
+    let body = fetch(requested, HeaderMap::new(), max_size, None, deadline).await?;
 
     let content_type = body.content_type.as_deref().unwrap_or_default();
     let mime = content_type.split(';').next().unwrap_or_default().trim();
@@ -403,6 +404,7 @@ fn extract_attr(tag: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::webview::common::MAX_PAGE_SIZE;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -695,7 +697,7 @@ pub(crate) mod tests {
         url: &Url,
         deadline: Instant,
     ) -> Result<(Url, String, HashMap<String, String>), String> {
-        block_on(load_page(url.as_str(), true, deadline))
+        block_on(load_page(url.as_str(), true, MAX_PAGE_SIZE, deadline))
     }
 
     #[test]
@@ -708,7 +710,7 @@ pub(crate) mod tests {
         });
         for (requested, expected) in [("old", "new/page"), ("old#part", "new/page#part")] {
             let requested = server.join(requested).unwrap();
-            let (url, result) = block_on(fetch_html(requested.into(), true));
+            let (url, result) = block_on(fetch_html(requested.into(), true, MAX_PAGE_SIZE));
             assert_eq!(url, server.join(expected).unwrap().as_str());
             let css = result.unwrap().1;
             assert_eq!(css[server.join("new/a.css").unwrap().as_str()], "p{}");
@@ -804,7 +806,7 @@ pub(crate) mod tests {
 
     #[test]
     fn error_keeps_requested_url() {
-        let (url, result) = block_on(fetch_html("http://[".into(), true));
+        let (url, result) = block_on(fetch_html("http://[".into(), true, MAX_PAGE_SIZE));
         assert_eq!(url, "http://[");
         assert!(result.is_err());
     }
@@ -813,6 +815,15 @@ pub(crate) mod tests {
     fn endless_body_is_cut_off() {
         let server = serve(|_, _, stream| send_endless(stream));
         assert!(load(&server, soon()).unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn page_up_to_the_given_size() {
+        let server = serve(|_, _, stream| send(stream, "200 OK", "", &"x".repeat(3000)));
+        for (max_size, fits) in [(2999, false), (3000, true), (usize::MAX, true)] {
+            let (_, result) = block_on(fetch_html(server.clone().into(), false, max_size));
+            assert_eq!(result.is_ok(), fits, "{max_size}");
+        }
     }
 
     #[test]
@@ -894,7 +905,7 @@ pub(crate) mod tests {
             counter.fetch_add(1, Ordering::Relaxed);
             send(stream, "200 OK", "", "<link rel=stylesheet href=a.css>");
         });
-        let (_, result) = block_on(fetch_html(server.into(), false));
+        let (_, result) = block_on(fetch_html(server.into(), false, MAX_PAGE_SIZE));
         assert!(result.unwrap().1.is_empty());
         assert_eq!(requests.load(Ordering::Relaxed), 1);
     }
