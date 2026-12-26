@@ -39,9 +39,10 @@ pub(crate) struct InputState {
     inside: bool,
     /// Buttons pressed inside and not released since.
     pressed: Vec<mouse::Button>,
-    /// Whether the last press of the left button or a finger reached the view, and wasn't released
-    /// since.
+    /// Whether the last press of the left button reached the view, and wasn't released since.
     press_seen: bool,
+    /// The same for fingers.
+    fingers: Vec<touch::Finger>,
     /// The last point that was forwarded.
     last: Point,
     /// The view, wanted size and view size last sent. Two views of different sizes would
@@ -83,9 +84,16 @@ impl InputState {
             // Pages don't get touches, but the focus follows them like in iced's text inputs.
             Event::Touch(event) => {
                 match event {
-                    touch::Event::FingerPressed { .. } => self.press(cursor.is_over(bounds)),
-                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. } => {
-                        self.release();
+                    touch::Event::FingerPressed { id, .. } => {
+                        self.focused = cursor.is_over(bounds);
+                        self.fingers.retain(|finger| finger != id);
+                        self.fingers.push(*id);
+                    }
+                    touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. } => {
+                        match self.fingers.iter().position(|finger| finger == id) {
+                            Some(index) => drop(self.fingers.swap_remove(index)),
+                            None => self.release(),
+                        }
                     }
                     touch::Event::FingerMoved { .. } => {}
                 }
@@ -115,11 +123,6 @@ impl InputState {
         wanted.map(|id| ViewEvent::Focus(id, true)).or(lost)
     }
 
-    fn press(&mut self, inside: bool) {
-        self.focused = inside;
-        self.press_seen = true;
-    }
-
     fn release(&mut self) {
         // Something above the view took the press.
         if !std::mem::take(&mut self.press_seen) {
@@ -138,7 +141,8 @@ impl InputState {
         let point = match event {
             mouse::Event::ButtonPressed(button) => {
                 if button == mouse::Button::Left {
-                    self.press(over.is_some());
+                    self.focused = over.is_some();
+                    self.press_seen = true;
                 }
                 let point = over?;
                 self.enter();

@@ -187,19 +187,27 @@ fn click_on_a_layer_above_takes_the_focus() {
 }
 
 impl InputState {
-    fn touch(&mut self, event: fn(touch::Finger, Point) -> touch::Event, x: f32, y: f32) {
-        let event = Event::Touch(event(touch::Finger(0), Point::new(x, y)));
+    fn touch(
+        &mut self,
+        event: fn(touch::Finger, Point) -> touch::Event,
+        finger: u64,
+        x: f32,
+        y: f32,
+    ) {
+        let event = Event::Touch(event(touch::Finger(finger), Point::new(x, y)));
         assert_eq!(self.update(&event, BOUNDS, at(x, y), VIEW, SIZE), None);
     }
 
     fn tap(&mut self, x: f32, y: f32) {
         self.touch(
             |id, position| touch::Event::FingerPressed { id, position },
+            0,
             x,
             y,
         );
         self.touch(
             |id, position| touch::Event::FingerLifted { id, position },
+            0,
             x,
             y,
         );
@@ -226,6 +234,21 @@ fn a_tap_moves_the_focus() {
 }
 
 #[test]
+fn two_fingers_keep_the_focus() {
+    let pressed = |id, position| touch::Event::FingerPressed { id, position };
+    let lifted = |id, position| touch::Event::FingerLifted { id, position };
+    let mut state = InputState::default();
+    for (event, finger) in [(pressed as fn(_, _) -> _, 1), (pressed, 2), (lifted, 1)] {
+        state.touch(event, finger, 110.0, 60.0);
+    }
+    assert!(state.focused);
+    state.touch(lifted, 2, 110.0, 60.0);
+    assert!(state.focused);
+    state.touch(lifted, 2, 110.0, 60.0);
+    assert!(!state.focused, "a layer above took the press");
+}
+
+#[test]
 fn a_tap_on_a_layer_above_takes_the_focus() {
     let mut state = InputState::default();
     state.tap(110.0, 60.0);
@@ -233,6 +256,7 @@ fn a_tap_on_a_layer_above_takes_the_focus() {
     // The layer captured the press, only the end arrives.
     state.touch(
         |id, position| touch::Event::FingerLifted { id, position },
+        0,
         120.0,
         60.0,
     );
