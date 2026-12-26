@@ -280,7 +280,7 @@ struct LitehtmlView {
     /// Fetched image bytes waiting to be flushed into the container.
     /// Accumulated between render cycles so multiple images cause only
     /// one layout instead of one per image.
-    staged_images: Vec<(String, Vec<u8>, bool)>,
+    staged_images: Vec<(String, Vec<u8>)>,
     /// Selection highlight rects in logical coords of the document.
     /// Drawn as iced quads by the widget so the base image Handle stays stable.
     selection_rects: Vec<[f32; 4]>,
@@ -609,7 +609,7 @@ fn max_render_height(width: u32, scale: f32) -> u32 {
 }
 
 fn load_staged_images(view: &mut LitehtmlView) {
-    for (url, bytes, _) in std::mem::take(&mut view.staged_images) {
+    for (url, bytes) in std::mem::take(&mut view.staged_images) {
         let inner = view.container_mut().inner_mut();
         inner.load_image_data(&url, &bytes);
     }
@@ -682,7 +682,7 @@ fn lay_out(view: &mut LitehtmlView) {
 
 /// The height of the frame in logical pixels.
 fn frame_height(view: &LitehtmlView) -> u32 {
-    // `rebuild_document` keeps the content height within `max_render_height`. A short page still
+    // `lay_out` keeps the content height within `max_render_height`. A short page still
     // paints its background over the whole view.
     let scale = view.container().inner().scale_factor();
     let max_height = max_render_height(view.size.width, scale);
@@ -1148,17 +1148,15 @@ impl Engine for Litehtml {
         id: ViewId,
         url: &str,
         bytes: &[u8],
-        redraw_on_ready: bool,
+        _redraw_on_ready: bool,
     ) {
         let Some(view) = self.views.get_mut(id) else {
             return;
         };
-        if let Some(existing) = view.staged_images.iter_mut().find(|(u, _, _)| u == url) {
+        if let Some(existing) = view.staged_images.iter_mut().find(|(u, _)| u == url) {
             existing.1 = bytes.to_vec();
-            existing.2 = redraw_on_ready;
         } else {
-            view.staged_images
-                .push((url.to_string(), bytes.to_vec(), redraw_on_ready));
+            view.staged_images.push((url.to_string(), bytes.to_vec()));
         }
     }
 
