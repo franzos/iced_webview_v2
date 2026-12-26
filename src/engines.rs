@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::fmt;
 #[cfg(feature = "blitz")]
 use std::sync::{Arc, Mutex};
 
+use crate::webview::common::without_credentials;
 use crate::ImageInfo;
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
@@ -46,13 +48,25 @@ pub mod servo;
 pub mod cef_engine;
 
 /// Creation of new pages to be of a html type or a url
-#[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[derive(Clone, Eq, PartialEq, PartialOrd, Ord)]
 pub enum PageType {
     /// The page at a URL. litehtml and Blitz load http(s) only, and need `on_action`.
     Url(String),
     /// HTML from the app. Its size isn't limited, see the crate documentation. litehtml loads its
     /// images, but not the stylesheets it links to or imports.
     Html(String),
+}
+
+impl fmt::Debug for PageType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(url) => {
+                let url = without_credentials(url.clone());
+                f.debug_tuple("Url").field(&url).finish()
+            }
+            Self::Html(html) => f.debug_tuple("Html").field(html).finish(),
+        }
+    }
 }
 
 /// Enables browser engines to display their images in different formats

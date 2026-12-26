@@ -592,6 +592,14 @@ fn failed_page_shows_an_error<W: Webview>() {
     assert!(webview.view(id).html.contains("&lt;timed out&gt;"));
     assert!(webview.view(id).css.is_empty());
     assert!(webview.load(id).pending.is_none());
+
+    webview.page_arrives(
+        id,
+        "https://me:hunter2@b.example/",
+        Err("x".into()),
+        epoch + 1,
+    );
+    assert!(webview.view(id).html.contains("<p>https://b.example/</p>"));
 }
 
 fn late_images_are_dropped<W: Webview>() {
@@ -1190,6 +1198,42 @@ fn pasted_text_is_cut_and_never_printed() {
     assert_eq!(printed, expected);
     let printed = format!("{:#?}", advanced::Action::Paste(1, 2, 3, secret));
     assert!(!printed.contains("hunter2"), "{printed}");
+}
+
+#[test]
+fn printed_actions_have_no_credentials() {
+    let url = "https://me:hunter2@a.example/x";
+    let parsed = Url::parse(url).unwrap();
+    let html = "<a href='https://me:hunter2@a.example/'>".to_string();
+    let css = HashMap::from([(url.to_string(), String::new())]);
+    macro_rules! printed {
+        ($webview:ident, $go_to_url:expr) => {{
+            use $webview::Action;
+            [
+                $go_to_url,
+                Action::CreateView(PageType::Url(url.into())),
+                Action::FetchComplete(1, url.into(), Ok((html.clone(), css.clone())), 2),
+                Action::FetchComplete(1, url.into(), Err("timed out".into()), 2),
+                Action::ImageFetchComplete(1, url.into(), Ok(b"image".to_vec()), true, 2),
+            ]
+            .map(|action| {
+                assert!(!format!("{action:#?}").contains("hunter2"));
+                format!("{action:?}")
+            })
+        }};
+    }
+    let rest = [
+        "CreateView(Url(\"https://a.example/x\"))",
+        "FetchComplete(1, \"https://a.example/x\", Ok(40), 2)",
+        "FetchComplete(1, \"https://a.example/x\", Err(\"timed out\"), 2)",
+        "ImageFetchComplete(1, \"https://a.example/x\", Ok(5), true, 2)",
+    ];
+    let basic = printed!(basic, Action::GoToUrl(parsed.clone()));
+    assert_eq!(basic[0], "GoToUrl(\"https://a.example/x\")");
+    assert_eq!(basic[1..], rest);
+    let advanced = printed!(advanced, Action::GoToUrl(7, parsed.clone()));
+    assert_eq!(advanced[0], "GoToUrl(7, \"https://a.example/x\")");
+    assert_eq!(advanced[1..], rest);
 }
 
 /// What the engine was told since the last call.

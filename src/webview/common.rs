@@ -3,6 +3,7 @@
 //! by passing variant constructors as `make_action`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,8 +67,8 @@ impl PastedText {
     }
 }
 
-impl std::fmt::Debug for PastedText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for PastedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PastedText({} bytes)", self.text.len())
     }
 }
@@ -174,7 +175,7 @@ pub(crate) fn block_remote(loads: &mut Loads) {
     }
 }
 
-/// The URL to tell the app, without the credentials, which can look like a host.
+/// The URL to show or log, without the credentials, which can look like a host.
 pub(crate) fn without_credentials(url: String) -> String {
     match Url::parse(&url) {
         Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
@@ -184,6 +185,20 @@ pub(crate) fn without_credentials(url: String) -> String {
         }
         _ => url,
     }
+}
+
+/// `Debug` for a variant of an `Action`. Apps log actions, so addresses have to pass through
+/// [`without_credentials`].
+pub(crate) fn debug_action(
+    f: &mut fmt::Formatter<'_>,
+    name: &str,
+    fields: &[&dyn fmt::Debug],
+) -> fmt::Result {
+    let mut tuple = f.debug_tuple(name);
+    for field in fields {
+        tuple.field(field);
+    }
+    tuple.finish()
 }
 
 /// Where a clicked anchor should take the view.
@@ -225,7 +240,7 @@ pub(crate) fn resolve_anchor_click(href: &str, current_url: &str) -> Option<Anch
             }
         }
         Err(e) => {
-            log::warn!("iced_webview: failed to resolve anchor URL '{href}': {e}");
+            log::warn!("iced_webview: failed to resolve the address of a link: {e}");
             None
         }
     }
@@ -508,7 +523,7 @@ pub(crate) fn commit<E: Engine>(
     let (html, css_cache) = result.unwrap_or_else(|e| {
         let html = format!(
             "<html><body><h1>Failed to load</h1><p>{}</p><p>{}</p></body></html>",
-            crate::util::html_escape(&url),
+            crate::util::html_escape(&without_credentials(url.clone())),
             crate::util::html_escape(&e),
         );
         (html, HashMap::new())

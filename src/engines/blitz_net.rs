@@ -9,6 +9,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
 use crate::fetch::{fetch, has_foreign_credentials, take, LOAD_TIME, MAX_CSS_SIZE, MAX_IMAGE_SIZE};
+use crate::webview::common::without_credentials;
 
 /// Max number of requests to run at the same time, for stylesheets and for the rest.
 const MAX_PARALLEL: usize = 8;
@@ -221,11 +222,13 @@ impl NetProvider for Provider {
         let url = request.url.to_string();
         // Refused at once, or a page without a tick would keep waiting for its stylesheet.
         if let Err(e) = self.check(&request.url) {
-            log::debug!("iced_webview: refused to load '{url:.200}': {e}");
+            let shown = without_credentials(url.clone());
+            log::debug!("iced_webview: refused to load '{shown:.200}': {e}");
             return handler.error(url, e);
         }
         let Ok(runtime) = Handle::try_current() else {
-            log::warn!("iced_webview: no tokio runtime to load '{url:.200}'");
+            let shown = without_credentials(url.clone());
+            log::warn!("iced_webview: no tokio runtime to load '{shown:.200}'");
             return handler.error(url, "no tokio runtime".to_string());
         };
         let accept = request.headers.get(ACCEPT);
@@ -240,7 +243,8 @@ impl NetProvider for Provider {
                     handler.bytes(url, bytes);
                 }
                 Err(e) => {
-                    log::debug!("iced_webview: failed to load '{url:.200}': {e}");
+                    let shown = without_credentials(url.clone());
+                    log::debug!("iced_webview: failed to load '{shown:.200}': {e}");
                     handler.error(url, e);
                 }
             }

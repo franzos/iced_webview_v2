@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use crate::webview::widget::{self, ViewEvent};
 use crate::{engines, PageType, ViewId};
 
 #[allow(missing_docs)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 /// Handles Actions for Basic webview
 pub enum Action {
     /// Shows the view with this index
@@ -69,6 +70,44 @@ pub enum Action {
     /// Internal: a view gained or lost the keyboard focus.
     #[doc(hidden)]
     Focus(ViewId, bool),
+}
+
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut print = |name, fields: &[&dyn fmt::Debug]| common::debug_action(f, name, fields);
+        match self {
+            Self::ChangeView(index) => print("ChangeView", &[index]),
+            Self::CloseCurrentView => print("CloseCurrentView", &[]),
+            Self::CloseView(index) => print("CloseView", &[index]),
+            Self::CreateView(page) => print("CreateView", &[page]),
+            Self::GoBackward => print("GoBackward", &[]),
+            Self::GoForward => print("GoForward", &[]),
+            Self::GoToUrl(url) => {
+                let url = common::without_credentials(url.to_string());
+                print("GoToUrl", &[&url])
+            }
+            Self::Refresh => print("Refresh", &[]),
+            Self::SendKeyboardEvent(event) => print("SendKeyboardEvent", &[event]),
+            Self::SendMouseEvent(event, point) => print("SendMouseEvent", &[event, point]),
+            Self::Update => print("Update", &[]),
+            Self::Resize(size) => print("Resize", &[size]),
+            Self::CopySelection => print("CopySelection", &[]),
+            Self::ImageFetchComplete(id, url, result, redraw_on_ready, epoch) => {
+                let url = common::without_credentials(url.clone());
+                let size = result.as_ref().map(Vec::len);
+                let fields: [&dyn fmt::Debug; 5] = [id, &url, &size, redraw_on_ready, epoch];
+                print("ImageFetchComplete", &fields)
+            }
+            Self::FetchComplete(id, url, result, epoch) => {
+                let url = common::without_credentials(url.clone());
+                let size = result.as_ref().map(|(html, _)| html.len());
+                print("FetchComplete", &[id, &url, &size, epoch])
+            }
+            Self::Paste(id, field, epoch, text) => print("Paste", &[id, field, epoch, text]),
+            Self::SetScaleFactor(scale) => print("SetScaleFactor", &[scale]),
+            Self::Focus(id, focused) => print("Focus", &[id, focused]),
+        }
+    }
 }
 
 /// The Basic WebView widget that creates views and shows one at a time.

@@ -74,7 +74,8 @@ pub(crate) async fn fetch(
         if e.is_timeout() {
             "timed out".to_string()
         } else {
-            e.to_string()
+            // A redirect can bring credentials along.
+            e.without_url().to_string()
         }
     };
     let too_large = || format!("too large: exceeds {limit} byte limit");
@@ -774,6 +775,17 @@ pub(crate) mod tests {
         assert!(foreign("http://admin:admin@192.168.1.1/"));
         assert!(foreign("http://admin@192.168.1.1/"));
         assert!(has_foreign_credentials(&page, None));
+    }
+
+    #[test]
+    fn errors_have_no_credentials() {
+        let server = serve(|_, head, stream| {
+            let host = head.lines().find_map(|line| line.strip_prefix("host: "));
+            let location = format!("Location: http://admin:hunter2@{}/\r\n", host.unwrap());
+            send(stream, "302 Found", &location, "");
+        });
+        let error = get(&server, 1000, soon()).err().unwrap();
+        assert_eq!(error, "error following redirect");
     }
 
     #[test]
