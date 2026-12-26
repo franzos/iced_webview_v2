@@ -32,6 +32,7 @@ struct FakeView {
     refreshes: usize,
     wanted: Vec<String>,
     staged: Vec<String>,
+    flush_time: Duration,
     shown: Vec<String>,
     clicked: Option<String>,
     selected: Option<String>,
@@ -173,6 +174,7 @@ impl Engine for Fake {
     }
     fn flush_staged_images(&mut self, id: ViewId, _: Size<u32>) {
         let view = self.view(id);
+        std::thread::sleep(view.flush_time);
         view.shown.append(&mut view.staged);
     }
 }
@@ -493,6 +495,7 @@ on_both! {
     late_images_are_dropped
     images_show_when_the_last_one_ends
     images_show_after_a_second
+    images_wait_longer_on_a_slow_page
     background_view_shows_its_images
     image_limit_is_per_view_and_page
     closing_during_a_fetch
@@ -657,6 +660,23 @@ fn images_show_after_a_second<W: Webview>() {
     let _ = webview.tick();
     assert_eq!(webview.view(id).shown, ["1"]);
     assert!(webview.load(id).staged_since.is_none());
+}
+
+fn images_wait_longer_on_a_slow_page<W: Webview>() {
+    let mut webview = mapped::<W>();
+    let id = webview.create(html("page"));
+    webview.find_images(id, 3);
+    let epoch = webview.epoch(id);
+    webview.view(id).flush_time = Duration::from_millis(300);
+    for (src, waited, shown) in [("1", 1, 1), ("2", 1, 1), ("2", 60, 2)] {
+        webview.image(id, src, epoch);
+        webview.load(id).inflight = 1;
+        let since = webview.load(id).staged_since.as_mut().unwrap();
+        *since = since.checked_sub(Duration::from_secs(waited)).unwrap();
+        let _ = webview.tick();
+        webview.view(id).shown.dedup();
+        assert_eq!(webview.view(id).shown.len(), shown, "after {waited} s");
+    }
 }
 
 fn background_view_shows_its_images<W: Webview>() {

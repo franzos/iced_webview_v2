@@ -138,6 +138,8 @@ pub(crate) struct Load {
     budget: Arc<AtomicUsize>,
     /// When the first image arrived that isn't shown yet.
     staged_since: Option<Instant>,
+    /// How long it waits for the others.
+    flush_delay: Duration,
     /// The page being fetched.
     pending: Option<String>,
     /// Whether remote content was on when the page being fetched was requested.
@@ -156,6 +158,7 @@ impl Load {
             fetched: 0,
             budget: Arc::new(AtomicUsize::new(MAX_IMAGE_BYTES)),
             staged_since: None,
+            flush_delay: FLUSH_DELAY,
             pending: None,
             pending_remote: remote,
             remote,
@@ -621,10 +624,13 @@ pub(crate) fn flush_images<E: Engine>(engine: &mut E, loads: &mut Loads, size: S
     for (&view_id, load) in loads {
         let due = load
             .staged_since
-            .is_some_and(|since| load.inflight == 0 || since.elapsed() >= FLUSH_DELAY);
+            .is_some_and(|since| load.inflight == 0 || since.elapsed() >= load.flush_delay);
         if due {
             load.staged_since = None;
+            let start = Instant::now();
             engine.flush_staged_images(view_id, size);
+            // Leaves the app most of the time if the images of a slow page trickle in.
+            load.flush_delay = FLUSH_DELAY.max(4 * start.elapsed());
         }
     }
 }

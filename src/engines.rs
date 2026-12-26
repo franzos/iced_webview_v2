@@ -276,7 +276,8 @@ pub trait Engine {
 
     /// Flush all staged images into the document and redraw.
     /// Called when a view's last image fetch has completed, or a second
-    /// after its first image arrived, so a batch needs a single redraw.
+    /// after its first image arrived, so a batch needs a single redraw. If
+    /// the last call was slow, it takes longer.
     fn flush_staged_images(&mut self, _id: ViewId, _size: Size<u32>) {}
 
     /// Return all active view IDs.
