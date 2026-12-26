@@ -145,6 +145,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 - `set_remote_content(false)` keeps a page from loading images, stylesheets, fonts and frames, so a mail can't report that it was opened. It returns whether the engine enforces it: litehtml, Blitz and Servo do, CEF doesn't. The page itself and links the user follows still load.
 - Pages can make the app request any http(s) address, including `localhost` and private networks (SSRF).
 - `PageType::Html` has no size limit. Set your own, for example 1 or 2 MB. With litehtml, a page made of many elements and many CSS selectors can still block the app for 10 seconds at that size.
+- Blitz doesn't limit the cost of CSS selectors. 6,000 elements and a single `a ~ b` rule, 100 KB of HTML, block the app for 10 seconds, and ten times as many elements for hours. litehtml has a limit for it.
 - litehtml and Blitz limit what they load and draw. Servo and CEF don't:
 
 | | litehtml | Blitz |

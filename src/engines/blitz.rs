@@ -157,6 +157,11 @@ impl Drop for BlitzView {
 ///
 /// The main thread on Windows has 1 MB of stack, which nested grids can still overflow.
 ///
+/// ## Slow pages
+///
+/// The cost of CSS selectors isn't limited. A page of 100 KB with 6,000 elements and one `a ~ b` rule
+/// blocks the app's thread for 10 seconds, and the time grows with the cube of the elements.
+///
 /// ## Color scheme
 ///
 /// `prefers-color-scheme` follows the environment variable `ICED_WEBVIEW_COLOR_SCHEME` (`dark` or

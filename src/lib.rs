@@ -62,7 +62,8 @@
 //!   it.
 //! - Limit the size of [`PageType::Html`], for example to 1 or 2 MB. The library only limits pages
 //!   it fetches. Layout runs on the app's thread, and a page made to be slow can block it for
-//!   seconds even below that.
+//!   seconds even below that. With Blitz it can be hours, because the cost of CSS selectors isn't
+//!   limited.
 //! - Pages can make the app request any http(s) address, `localhost` and private networks included
 //!   (SSRF), and redirects are followed. Turning remote content off stops this for everything but
 //!   the page itself and the links a user follows.
