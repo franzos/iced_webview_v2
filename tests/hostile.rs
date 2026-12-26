@@ -1534,8 +1534,10 @@ fn servo_sockets() {
         };
         PageType::Html(format!(
             "<title>{name}</title><iframe srcdoc=\"<script>{}</script>\"></iframe><script>\
+             window.SharedWorker && new SharedWorker(URL.createObjectURL(new Blob([{:?}])));\
              new Worker(URL.createObjectURL(new Blob([{:?}])))</script>",
             socket("frame"),
+            socket("shared"),
             socket("worker")
         ))
     };
@@ -1554,6 +1556,8 @@ fn servo_sockets() {
             run(&mut engine, 10);
         }
     }
+    // They would outlive their page.
+    assert_eq!(count("/refresh-shared"), 0);
     engine.set_remote_content(false);
     run(&mut engine, 200);
     assert_eq!(sends(&mut engine, "refresh"), [true; 2]);

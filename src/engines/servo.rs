@@ -20,7 +20,7 @@ use servo::profile_traits::{generic_channel, time::ProfilerChan};
 use servo::{
     CreateNewWebViewRequest, Cursor, InputEvent, KeyboardEvent, MouseButton as ServoMouseButton,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
-    RenderingContext, Servo as ServoInstance, ServoBuilder, ServoDelegate,
+    Preferences, RenderingContext, Servo as ServoInstance, ServoBuilder, ServoDelegate,
     SoftwareRenderingContext, TraversalId, WebDriverCommandMsg, WebDriverLoadStatus,
     WebDriverLoadStatusMessage, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
     WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
@@ -448,6 +448,8 @@ struct ServoView {
 /// Servo runs in the app's process, without a sandbox. A page that exploits a bug in Servo or
 /// SpiderMonkey has the rights of the app.
 ///
+/// Shared workers are turned off, because Servo keeps them running after their page is gone.
+///
 /// Pages can't load or navigate to `file:` URLs, unless the page itself is a local file that the
 /// app opened with [`PageType::Url`]. A local page that shows a remote one in a frame can lose
 /// that access until it is refreshed.
@@ -462,11 +464,13 @@ struct ServoView {
 /// - A script can go back to a page of the view's history that is still in memory. That sends no
 ///   request for the page, and what it loads is blocked.
 /// - The first `goto` or refresh after turning it on or off starts a new history for that view, and
-///   nothing of its earlier pages is left. A link followed before that leads to a page without
+///   nothing of its earlier pages is left, except for one whose script never ends: Servo can't stop
+///   it, and its workers keep their sockets. A link followed before that leads to a page without
 ///   remote content.
-/// - `goto`, a refresh, back and forward each request one page at most, with GET and without a
-///   `Referer`. A page that a form led to is requested without the form's data. If Servo has dropped
-///   it from memory, going back to it shows an empty page until it is refreshed.
+/// - `goto`, a refresh, back and forward each request one page at most, with GET. Only back and
+///   forward can send a `Referer`, the one that the page was first requested with. A page that a
+///   form led to is requested without the form's data. If Servo has dropped it from memory, going
+///   back to it shows an empty page until it is refreshed.
 /// - A refresh loads the page like `goto` does. It adds an entry to the history, and there is
 ///   nothing to go forward to afterwards.
 /// - A script can change the page's address within its site (`history.replaceState`), as in
@@ -520,7 +524,13 @@ impl Servo {
             notify: Arc::clone(&notify),
         };
 
+        let preferences = Preferences {
+            // They run until the process ends, with any socket they opened.
+            dom_sharedworker_enabled: false,
+            ..Preferences::default()
+        };
         let instance = ServoBuilder::default()
+            .preferences(preferences)
             .event_loop_waker(Box::new(waker))
             .build();
         let no_view_remote = Rc::new(Cell::new(true));
