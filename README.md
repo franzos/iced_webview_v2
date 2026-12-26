@@ -150,7 +150,7 @@ Without updates, Servo and CEF show nothing. The basic `WebView` still renders `
 | | litehtml | Blitz |
 |---|---|---|
 | Page from a URL | 2 MB | 2 MB |
-| Stylesheet | 1 MB | 1 MB |
+| Stylesheet | 1 MB, 4 MB per page | 1 MB |
 | Image or other resource | 10 MB | 10 MB |
 | Together, per page | 128 images, 64 MB | 512 requests, 64 MB |
 | Time | 30 s for a page with its stylesheets, 30 s per image | 30 s for a page, 30 s per request |

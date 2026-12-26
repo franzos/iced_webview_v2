@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,7 @@ use iced::{Point, Rectangle, Size};
 use percent_encoding::percent_decode_str;
 
 use super::{Engine, PageType, PixelFormat, ViewId, ViewManager, FRAME_TIME};
+use crate::fetch::MAX_CSS_BYTES;
 use crate::util::resolve_url;
 use crate::ImageInfo;
 
@@ -51,6 +52,9 @@ struct WebviewContainer {
     has_base: bool,
     caption: String,
     css_cache: RefCell<HashMap<String, String>>,
+    /// Bytes of stylesheets left for the document being built. litehtml parses a sheet again for
+    /// every link to it.
+    css_left: Cell<usize>,
     /// `data:` images that were decoded, or failed to. litehtml asks again for every element.
     data_images: HashSet<String>,
 }
@@ -64,6 +68,7 @@ impl WebviewContainer {
             has_base: false,
             caption: String::new(),
             css_cache: RefCell::new(HashMap::new()),
+            css_left: Cell::new(MAX_CSS_BYTES),
             data_images: HashSet::new(),
         }
     }
@@ -208,9 +213,12 @@ impl DocumentContainer for WebviewContainer {
         };
         let key = resolved.to_string();
         if let Some(cached) = self.css_cache.borrow().get(&key) {
-            return (cached.clone(), Some(key));
+            if let Some(left) = self.css_left.get().checked_sub(cached.len()) {
+                self.css_left.set(left);
+                return (cached.clone(), Some(key));
+            }
         }
-        // Not in cache — return empty (the CSS wasn't pre-fetched)
+        // Not fetched, or too much.
         (String::new(), None)
     }
     fn set_clip(&mut self, pos: Position, radius: BorderRadiuses) {
@@ -549,7 +557,8 @@ impl Drop for LitehtmlView {
 /// size and a new scale factor put them back to their start.
 ///
 /// Images load over http(s) and from `data:` URLs, up to 128 images and 64 MB per page.
-/// Stylesheets that a page links to, and the ones those import, load for [`PageType::Url`] only.
+/// Stylesheets that a page links to, and the ones those import, load for [`PageType::Url`] only, up
+/// to 4 MB per page. One that is linked twice counts twice.
 /// While remote content is off, only `data:` images load.
 pub struct Litehtml {
     views: ViewManager<LitehtmlView>,
@@ -617,6 +626,7 @@ fn rebuild_document(view: &mut LitehtmlView) {
     container.viewport = Size::new(w, h);
     container.base_url = page_url;
     container.has_base = false;
+    container.css_left.set(MAX_CSS_BYTES);
     container.caption.clear();
 
     let measure = view.container().inner().text_measure_fn();
@@ -2271,6 +2281,27 @@ mod tests {
         assert_ne!(pixels.data()[..4], RED);
         assert_eq!(pixels.data()[800 * 4 * 30..][..4], RED);
         assert!(pending(&mut engine).is_empty());
+    }
+
+    #[test]
+    fn stylesheets_share_a_limit_per_build() {
+        let half = format!("/*{}*/", "x".repeat(MAX_CSS_BYTES / 2 - 4));
+        let sheets = [("half", half.as_str()), ("last", "p{height:700px}")]
+            .map(|(name, css)| (format!("https://a.example/{name}"), css.to_string()));
+        for (halves, fits) in [(1, true), (2, false)] {
+            let (mut engine, id) = show_at("https://a.example/", "");
+            engine.set_css_cache(id, sheets.clone().into());
+            let links = "<link rel=stylesheet href=half>".repeat(halves);
+            load(
+                &mut engine,
+                id,
+                &format!("{links}<link rel=stylesheet href=last><p>"),
+            );
+            for _ in 0..3 {
+                assert_eq!(engine.get_content_height(id) >= 700.0, fits);
+                resize(&mut engine, id, 800, 600);
+            }
+        }
     }
 
     #[test]

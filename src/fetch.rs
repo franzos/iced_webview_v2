@@ -17,6 +17,9 @@ use url::Url;
 
 const MAX_PAGE_SIZE: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_CSS_SIZE: usize = 1024 * 1024;
+/// Max size of all stylesheets of a page together. GitHub has 2.6 MB. litehtml takes 80 MB of
+/// memory for 1 MB of selectors.
+pub(crate) const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_SIZE: usize = 10 * 1024 * 1024;
 /// Time for a page and its stylesheets together, or for one image.
 pub(crate) const LOAD_TIME: Duration = Duration::from_secs(30);
@@ -190,6 +193,7 @@ async fn fetch_stylesheets(
     let mut cache = HashMap::new();
     let mut attempted = HashSet::new();
     let mut waiting: VecDeque<(Url, usize)> = links.into_iter().map(|url| (url, 0)).collect();
+    let budget = AtomicUsize::new(MAX_CSS_BYTES);
     let mut running = FuturesUnordered::new();
 
     loop {
@@ -197,11 +201,12 @@ async fn fetch_stylesheets(
             let Some((url, depth)) = waiting.pop_front() else {
                 break;
             };
+            let budget = &budget;
             if attempted.len() < MAX_STYLESHEETS
                 && !has_foreign_credentials(&url, Some(page))
                 && attempted.insert(url.clone())
             {
-                running.push(async move { (fetch_css(&url, deadline).await, url, depth) });
+                running.push(async move { (fetch_css(&url, budget, deadline).await, url, depth) });
             }
         }
         let Some((css, url, depth)) = running.next().await else {
@@ -217,9 +222,11 @@ async fn fetch_stylesheets(
     }
 }
 
-/// Fetch a single stylesheet. Returns None on failure.
-async fn fetch_css(url: &Url, deadline: Instant) -> Option<String> {
-    let body = fetch(url.clone(), HeaderMap::new(), MAX_CSS_SIZE, None, deadline)
+/// Fetch a single stylesheet. `budget` holds the bytes left for all of its page. Returns None on
+/// failure.
+async fn fetch_css(url: &Url, budget: &AtomicUsize, deadline: Instant) -> Option<String> {
+    let (headers, budget) = (HeaderMap::new(), Some(budget));
+    let body = fetch(url.clone(), headers, MAX_CSS_SIZE, budget, deadline)
         .await
         .ok()?;
     let content_type = body.content_type.as_deref().unwrap_or_default();
@@ -767,6 +774,20 @@ pub(crate) mod tests {
         assert!(foreign("http://admin:admin@192.168.1.1/"));
         assert!(foreign("http://admin@192.168.1.1/"));
         assert!(has_foreign_credentials(&page, None));
+    }
+
+    #[test]
+    fn stylesheets_share_a_limit() {
+        let server = serve(|path, _, stream| match path {
+            "/" => {
+                let link = |i| format!("<link rel=stylesheet href={i}.css>");
+                send(stream, "200 OK", "", &(0..20).map(link).collect::<String>());
+            }
+            _ => send(stream, "200 OK", "", &"a".repeat(MAX_CSS_SIZE / 2)),
+        });
+        let (_, _, css) = load(&server, soon()).unwrap();
+        let total: usize = css.values().map(String::len).sum();
+        assert!((1..=MAX_CSS_BYTES).contains(&total), "{total} bytes");
     }
 
     #[test]

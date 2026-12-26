@@ -141,6 +141,23 @@ const CASES: &[Case] = &[
     },
     #[cfg(feature = "litehtml")]
     Case {
+        name: "litehtml 256 links to one stylesheet",
+        fixed: true,
+        run: || {
+            let mut engine = iced_webview::Litehtml::default();
+            let id = engine.new_view(Size::new(1920, 1080), None);
+            let sheet = "a,".repeat(512 * 1024 - 10) + "a{color:red}";
+            let url = "https://a.example/a.css".to_string();
+            engine.set_css_cache(id, [(url.clone(), sheet)].into());
+            let links = format!("<link rel=stylesheet href='{url}'>").repeat(256);
+            engine.goto(id, PageType::Html(links + "<p>x"));
+            engine.render();
+            assert_height(engine.get_content_height(id), 1.0, 1080.0);
+            assert_peak(800);
+        },
+    },
+    #[cfg(feature = "litehtml")]
+    Case {
         name: "litehtml 100000 panes",
         fixed: true,
         run: || {
