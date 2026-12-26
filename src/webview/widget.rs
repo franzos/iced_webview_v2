@@ -6,7 +6,7 @@ use std::sync::Arc;
 use iced::advanced::widget::{operation, tree, Meta, Operation, Tree};
 use iced::advanced::{image, layout, renderer, Layout, Shell, Widget};
 use iced::mouse::{self, Interaction};
-use iced::{keyboard, window, Color, Element, Event, Length, Point, Rectangle, Size};
+use iced::{keyboard, touch, window, Color, Element, Event, Length, Point, Rectangle, Size};
 
 use crate::engines::Engine;
 use crate::webview::common::Focus;
@@ -39,8 +39,9 @@ pub(crate) struct InputState {
     inside: bool,
     /// Buttons pressed inside and not released since.
     pressed: Vec<mouse::Button>,
-    /// Whether the left button was pressed outside and not released since.
-    pressed_outside: bool,
+    /// Whether the last press of the left button or a finger reached the view, and wasn't released
+    /// since.
+    press_seen: bool,
     /// The last point that was forwarded.
     last: Point,
     /// The view, wanted size and view size last sent. Two views of different sizes would
@@ -79,6 +80,17 @@ impl InputState {
                 (self.focused || always).then(|| ViewEvent::Keyboard(event.clone()))
             }
             Event::Mouse(event) => self.mouse(*event, bounds, cursor),
+            // Pages don't get touches, but the focus follows them like in iced's text inputs.
+            Event::Touch(event) => {
+                match event {
+                    touch::Event::FingerPressed { .. } => self.press(cursor.is_over(bounds)),
+                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. } => {
+                        self.release();
+                    }
+                    touch::Event::FingerMoved { .. } => {}
+                }
+                None
+            }
             Event::Window(window::Event::Focused) => {
                 self.window_unfocused = false;
                 None
@@ -103,6 +115,18 @@ impl InputState {
         wanted.map(|id| ViewEvent::Focus(id, true)).or(lost)
     }
 
+    fn press(&mut self, inside: bool) {
+        self.focused = inside;
+        self.press_seen = true;
+    }
+
+    fn release(&mut self) {
+        // Something above the view took the press.
+        if !std::mem::take(&mut self.press_seen) {
+            self.focused = false;
+        }
+    }
+
     fn mouse(
         &mut self,
         event: mouse::Event,
@@ -114,8 +138,7 @@ impl InputState {
         let point = match event {
             mouse::Event::ButtonPressed(button) => {
                 if button == mouse::Button::Left {
-                    self.focused = over.is_some();
-                    self.pressed_outside = over.is_none();
+                    self.press(over.is_some());
                 }
                 let point = over?;
                 self.enter();
@@ -125,20 +148,15 @@ impl InputState {
                 point
             }
             mouse::Event::ButtonReleased(button) => {
+                if button == mouse::Button::Left {
+                    self.release();
+                }
                 match self.pressed.iter().position(|&pressed| pressed == button) {
                     Some(index) => {
                         self.pressed.swap_remove(index);
                         position.unwrap_or(self.last)
                     }
-                    None => {
-                        // Something above the view took the press.
-                        if button == mouse::Button::Left
-                            && !std::mem::take(&mut self.pressed_outside)
-                        {
-                            self.focused = false;
-                        }
-                        over?
-                    }
+                    None => over?,
                 }
             }
             mouse::Event::CursorMoved { .. } if over.is_some() || !self.pressed.is_empty() => {

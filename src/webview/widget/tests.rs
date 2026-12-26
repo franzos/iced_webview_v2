@@ -186,6 +186,59 @@ fn click_on_a_layer_above_takes_the_focus() {
     assert_eq!(state.key(key_released()), None);
 }
 
+impl InputState {
+    fn touch(&mut self, event: fn(touch::Finger, Point) -> touch::Event, x: f32, y: f32) {
+        let event = Event::Touch(event(touch::Finger(0), Point::new(x, y)));
+        assert_eq!(self.update(&event, BOUNDS, at(x, y), VIEW, SIZE), None);
+    }
+
+    fn tap(&mut self, x: f32, y: f32) {
+        self.touch(
+            |id, position| touch::Event::FingerPressed { id, position },
+            x,
+            y,
+        );
+        self.touch(
+            |id, position| touch::Event::FingerLifted { id, position },
+            x,
+            y,
+        );
+    }
+}
+
+#[test]
+fn a_tap_moves_the_focus() {
+    let mut state = InputState::default();
+    state.send(pressed(LEFT), at(110.0, 60.0));
+    state.send(released(LEFT), at(110.0, 60.0));
+    state.tap(10.0, 10.0);
+    assert_eq!(state.key(key_released()), None);
+
+    state.tap(110.0, 60.0);
+    assert!(state.key(key_released()).is_some());
+    state.send(pressed(LEFT), at(10.0, 10.0));
+    state.send(released(LEFT), at(10.0, 10.0));
+    assert_eq!(state.key(key_released()), None);
+
+    state.send(pressed(LEFT), at(110.0, 60.0));
+    state.send(released(LEFT), at(110.0, 60.0));
+    assert!(state.key(key_released()).is_some());
+}
+
+#[test]
+fn a_tap_on_a_layer_above_takes_the_focus() {
+    let mut state = InputState::default();
+    state.tap(110.0, 60.0);
+    assert!(state.focused);
+    // The layer captured the press, only the end arrives.
+    state.touch(
+        |id, position| touch::Event::FingerLifted { id, position },
+        120.0,
+        60.0,
+    );
+    assert_eq!(state.key(key_released()), None);
+}
+
 #[test]
 fn modifiers_need_no_focus() {
     let mut state = InputState::default();
