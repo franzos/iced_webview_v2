@@ -471,6 +471,12 @@ const CASES: &[Case] = &[
     },
     #[cfg(all(feature = "servo", target_os = "linux"))]
     Case {
+        name: "servo refresh",
+        fixed: true,
+        run: servo_refresh,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
         name: "servo twice",
         fixed: true,
         run: servo_twice,
@@ -721,6 +727,9 @@ fn servo_links() {
 }
 
 /// Answers with the path as the title. `/hang` never gets an answer, `/slow` one after 900 ms.
+///
+/// A page navigates to `go` again and again. With `post` it sends a form there after a click, or
+/// again and again with `busy`, which is how long its scripts then keep running.
 #[cfg(all(feature = "servo", target_os = "linux"))]
 struct Site {
     address: String,
@@ -743,7 +752,12 @@ impl Site {
                     let mut line = String::new();
                     let _ = BufReader::new(&stream).read_line(&mut line);
                     let path = line.split(' ').nth(1).unwrap_or_default().to_string();
-                    log.lock().unwrap().push(path.clone());
+                    let prefix = if line.starts_with("POST") {
+                        "POST "
+                    } else {
+                        ""
+                    };
+                    log.lock().unwrap().push(format!("{prefix}{path}"));
                     if path.starts_with("/hang") {
                         thread::sleep(TIMEOUT);
                     }
@@ -760,8 +774,16 @@ impl Site {
                     };
                     let page = "<title>/</title><img src=/image><a href=/slow-link \
                                 style='position:fixed;left:0;top:0;width:100%;height:100px'>x</a>\
-                                <script>const go = new URLSearchParams(location.search).get('go');\
+                                <form method=post><input name=secret value=x></form>\
+                                <script>const query = new URLSearchParams(location.search);\
+                                const go = query.get('go');\
                                 if (go) setInterval(() => location = go, 50);\
+                                const form = document.forms[0], busy = query.get('busy');\
+                                form.setAttribute('action', query.get('post'));\
+                                if (busy) setInterval(() => { form.submit(); setTimeout(() => {\
+                                const end = Date.now() + +busy; while (Date.now() < end); }, 2) }, 9);\
+                                else if (query.has('post')) onclick = event => {\
+                                event.preventDefault(); form.submit() };\
                                 document.title = location.pathname + ' ' + \
                                 [innerWidth, devicePixelRatio, document.hasFocus()]</script>";
                     let _ = write!(
@@ -1015,6 +1037,64 @@ fn servo_retry() {
         false
     });
     assert!(followed);
+}
+
+/// A refresh requests the page, and gives it no permission to send a form.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_refresh() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    engine.set_remote_content(false);
+    let wait = |engine: &mut iced_webview::Servo, path: &str, count| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while site.count(path) < count {
+            let requests = site.requests.lock().unwrap();
+            assert!(Instant::now() < end, "{path}: {requests:?}");
+            drop(requests);
+            run(engine, 10);
+        }
+    };
+    for (index, busy) in [1, 1, 1, 100, 300, 300].into_iter().enumerate() {
+        let path = format!("/own-{index}?post=&busy={busy}");
+        let id = engine.new_view(SIZE, Some(site.page(&path)));
+        wait(&mut engine, &path, 1);
+        run(&mut engine, 700);
+        // A form is already waiting for its permission.
+        thread::sleep(Duration::from_millis(30));
+        engine.refresh(id);
+        if index % 2 == 0 {
+            wait(&mut engine, &path, 2);
+            run(&mut engine, 700);
+            assert!(engine.get_title(id).starts_with(&format!("/own-{index} ")));
+            assert_eq!(site.count(&path), 2);
+        } else {
+            // Its request may be on the way.
+            run(&mut engine, busy);
+            let other = format!("/other-{index}");
+            engine.goto(id, site.page(&other));
+            site.shows(&mut engine, id, &other);
+        }
+        assert_eq!(site.count(&format!("POST {path}")), 0, "{path}");
+        engine.remove_view(id);
+    }
+
+    // A page that the user reached with a form is requested without the form.
+    let id = engine.new_view(SIZE, Some(site.page("/form?post=/result")));
+    while !engine.get_title(id).starts_with("/form ") {
+        run(&mut engine, 10);
+    }
+    run(&mut engine, 300);
+    click(&mut engine, id);
+    wait(&mut engine, "POST /result", 1);
+    while !engine.get_title(id).starts_with("/result ") {
+        run(&mut engine, 10);
+    }
+    engine.refresh(id);
+    wait(&mut engine, "/result", 1);
+    run(&mut engine, 500);
+    assert!(engine.get_title(id).starts_with("/result "));
+    assert_eq!(site.count("/result"), 1);
+    assert_eq!(site.count("POST /result"), 1);
 }
 
 #[cfg(all(feature = "servo", target_os = "linux"))]

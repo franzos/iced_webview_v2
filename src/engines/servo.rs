@@ -77,6 +77,16 @@ struct Retry {
     sent: Instant,
 }
 
+impl Retry {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            since: now,
+            sent: now,
+        }
+    }
+}
+
 /// Shared mutable state populated by the `WebViewDelegate` callbacks and
 /// drained each `update()` tick.
 struct DelegateState {
@@ -98,6 +108,9 @@ struct DelegateState {
     requested: RefCell<Option<Url>>,
     /// The page the app refreshes, until Servo asks whether it may navigate.
     refreshed: RefCell<Option<Url>>,
+    /// The page that was allowed for a refresh, until Servo requests it. Servo doesn't tell the
+    /// refresh from a form that the page sends to its own URL.
+    reloading: RefCell<Option<Url>>,
     /// How often a page or a frame in it navigates to the page in `requested` on its own, until
     /// Servo requests it that often.
     rivals: Cell<u32>,
@@ -136,11 +149,7 @@ impl DelegateState {
         self.leave();
         *self.requested.borrow_mut() = Some(url);
         self.strays.set(0);
-        let now = Instant::now();
-        self.retry.set(Some(Retry {
-            since: now,
-            sent: now,
-        }));
+        self.retry.set(Some(Retry::new()));
     }
 
     /// The app goes somewhere else than to the page it asked for, or a click led to.
@@ -155,7 +164,7 @@ impl DelegateState {
     }
 
     /// Whether a page may be requested while remote content is off. Uses up the permission.
-    fn take_permission(&self, url: &Url) -> bool {
+    fn take_permission(&self, url: &Url, is_get: bool) -> bool {
         let take = |allowed: &RefCell<Option<Url>>| {
             let mut allowed = allowed.borrow_mut();
             allowed
@@ -167,7 +176,18 @@ impl DelegateState {
             self.rivals.set(self.rivals.get() - 1);
             return true;
         }
-        let (requested, approved) = (take(&self.requested), take(&self.approved));
+        let approved = take(&self.approved);
+        if !is_get && !approved && !self.remote.get() && take(&self.reloading) {
+            // The form took the place of the refresh.
+            if is_requested && self.retry.get().is_none() {
+                self.retry.set(Some(Retry::new()));
+            }
+            return false;
+        }
+        let requested = take(&self.requested);
+        if requested {
+            self.reloading.take();
+        }
         if requested || approved {
             self.retry.set(None);
         }
@@ -242,7 +262,7 @@ impl WebViewDelegate for ViewDelegate {
             return request.deny();
         }
         if is_in(&state.refreshed, &request.url) {
-            state.refreshed.take();
+            *state.reloading.borrow_mut() = state.refreshed.take();
             return;
         }
         let needs_click = matches!(scheme, "http" | "https") && !state.remote.get();
@@ -266,7 +286,9 @@ impl WebViewDelegate for ViewDelegate {
         // Also set for a frame that a link or a script navigates.
         let allowed = if request.is_for_main_frame {
             state.local.set(scheme == "file");
-            let expected = state.take_permission(request.url.as_url()) || request.is_redirect;
+            let is_get = request.method == "GET";
+            let expected =
+                state.take_permission(request.url.as_url(), is_get) || request.is_redirect;
             if !expected {
                 state.strays.set(state.strays.get().saturating_add(1));
             }
@@ -428,6 +450,8 @@ struct ServoView {
 ///   request for the page, and what it loads is blocked.
 /// - Loading or refreshing a page after turning it on starts a new history for that view. A link
 ///   followed before that leads to a page without remote content.
+/// - A refresh always requests the page with GET, so one that a form led to is requested without the
+///   form's data.
 /// - After it has been off once, `navigator.sendBeacon` stays blocked, because Servo doesn't tell
 ///   which page uses it.
 ///
@@ -536,6 +560,7 @@ impl Servo {
             clicked: Cell::new(None),
             requested: RefCell::new(url.clone()),
             refreshed: RefCell::new(None),
+            reloading: RefCell::new(None),
             rivals: Cell::new(0),
             approved: RefCell::new(None),
             superseded: RefCell::new(None),
@@ -923,7 +948,7 @@ impl Engine for Servo {
     }
 
     fn refresh(&mut self, id: ViewId) {
-        let Some(view) = self.views.get(id) else {
+        let Some(view) = self.views.get_mut(id) else {
             return;
         };
         if self.remote_content.get() && !view.delegate_state.remote.get() {
@@ -938,7 +963,8 @@ impl Engine for Servo {
             }
             if let Some(url) = view.webview.url() {
                 *view.delegate_state.refreshed.borrow_mut() = Some(url.clone());
-                *view.delegate_state.requested.borrow_mut() = Some(url);
+                *view.delegate_state.requested.borrow_mut() = Some(url.clone());
+                view.pending = Some(url);
                 view.webview.reload();
             }
         }
@@ -952,6 +978,7 @@ impl Engine for Servo {
                 view.delegate_state.remote.set(false);
                 // Given while a script could navigate without a click.
                 view.delegate_state.approved.take();
+                view.delegate_state.rivals.set(0);
             }
         }
         true
