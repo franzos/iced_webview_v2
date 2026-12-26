@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::fmt;
 
+use crate::webview::common::without_credentials;
 use crate::ImageInfo;
 use iced::keyboard;
 use iced::mouse::{self, Interaction};
@@ -27,12 +29,24 @@ pub mod servo;
 pub mod cef_engine;
 
 /// Creation of new pages to be of a html type or a url
-#[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[derive(Clone, Eq, PartialEq, PartialOrd, Ord)]
 pub enum PageType {
     /// Allows visiting Url web pages
     Url(String),
     /// Allows custom html web pages
     Html(String),
+}
+
+impl fmt::Debug for PageType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(url) => {
+                let url = without_credentials(url.clone());
+                f.debug_tuple("Url").field(&url).finish()
+            }
+            Self::Html(html) => f.debug_tuple("Html").field(&html.len()).finish(),
+        }
+    }
 }
 
 /// Enables browser engines to display their images in different formats
@@ -46,6 +60,10 @@ pub enum PixelFormat {
 /// Alias of usize used for controlling specific views
 /// Only used by advanced to get views, basic simply uses u32
 pub type ViewId = usize;
+
+/// How often `subscription()` updates a view that has something to draw.
+#[cfg(feature = "litehtml")]
+const FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Trait to handle multiple browser engines
 /// Currently only supports cpu renders via pixel_buffer
@@ -140,7 +158,7 @@ pub trait Engine {
     }
 
     /// Take the last anchor click URL from a view, if any.
-    /// Called after mouse events to detect link navigation.
+    /// Called after mouse and keyboard events to detect link navigation.
     fn take_anchor_click(&mut self, _id: ViewId) -> Option<String> {
         None
     }
@@ -152,7 +170,7 @@ pub trait Engine {
     }
 
     /// Return image URLs discovered during layout that still need fetching.
-    /// Each entry is `(view_id, raw_src, baseurl, redraw_on_ready)` — the
+    /// Each entry is `(view_id, src, baseurl, redraw_on_ready)` — the
     /// consumer resolves URLs against baseurl and threads `redraw_on_ready`
     /// back through `load_image_from_bytes`.
     fn take_pending_images(&mut self) -> Vec<(ViewId, String, String, bool)> {
@@ -163,8 +181,23 @@ pub trait Engine {
     /// resolve stylesheets without network access during parsing.
     fn set_css_cache(&mut self, _id: ViewId, _cache: HashMap<String, String>) {}
 
+    /// Turn loading of remote images, stylesheets and other resources of a page on or off.
+    /// Returns whether the engine enforces it.
+    ///
+    /// Once it's off, `take_pending_images` returns nothing.
+    fn set_remote_content(&mut self, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Whether the webview layer fetches a page's stylesheets and images. `false` for engines
+    /// that fetch them on their own, and while remote content is off.
+    #[doc(hidden)]
+    fn prefetches_css(&self) -> bool {
+        true
+    }
+
     /// Inject fetched image bytes into a view's container, keyed by the
-    /// raw `src` value from the HTML. When `redraw_on_ready` is true, the
+    /// `src` that `take_pending_images` returned. When `redraw_on_ready` is true, the
     /// image doesn't affect layout (CSS background or `<img>` with explicit
     /// dimensions) so `doc.render()` can be skipped — only a redraw is needed.
     fn load_image_from_bytes(
@@ -177,8 +210,9 @@ pub trait Engine {
     }
 
     /// Flush all staged images into the document and redraw.
-    /// Called when all in-flight image fetches have completed so the
-    /// full batch is processed in a single redraw.
+    /// Called when a view's last image fetch has completed, or a second
+    /// after its first image arrived, so a batch needs a single redraw. If
+    /// the last call was slow, it takes longer.
     fn flush_staged_images(&mut self, _id: ViewId, _size: Size<u32>) {}
 
     /// Return all active view IDs.

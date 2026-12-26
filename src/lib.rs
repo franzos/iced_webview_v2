@@ -25,7 +25,6 @@
 //! [examples](https://github.com/franzos/iced_webview_v2/tree/main/examples) for full working code.
 //!
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use iced::widget::image;
 
@@ -61,15 +60,28 @@ fn next_generation() -> u64 {
     FRAME_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A frame's pixel buffer tagged with its generation, for the shader widget path.
+/// A frame's pixels tagged with their generation, for the shader widget path.
 #[cfg_attr(
     not(any(feature = "servo", feature = "cef", feature = "blitz")),
     allow(dead_code)
 )]
 #[derive(Clone, Debug)]
 pub struct FramePixels {
-    pub(crate) data: Arc<Vec<u8>>,
+    handle: image::Handle,
     pub(crate) generation: u64,
+}
+
+impl FramePixels {
+    #[cfg_attr(
+        not(any(feature = "servo", feature = "cef", feature = "blitz")),
+        allow(dead_code)
+    )]
+    pub(crate) fn data(&self) -> &[u8] {
+        match &self.handle {
+            image::Handle::Rgba { pixels, .. } => pixels,
+            _ => &[],
+        }
+    }
 }
 
 /// Image details for passing the view around
@@ -77,8 +89,7 @@ pub struct FramePixels {
 pub struct ImageInfo {
     width: u32,
     height: u32,
-    handle: Arc<OnceLock<image::Handle>>,
-    raw_pixels: Arc<Vec<u8>>,
+    handle: image::Handle,
     generation: u64,
 }
 
@@ -109,22 +120,14 @@ impl ImageInfo {
         Self {
             width,
             height,
-            handle: Arc::new(OnceLock::new()),
-            raw_pixels: Arc::new(pixels),
+            handle: image::Handle::from_rgba(width, height, pixels),
             generation: next_generation(),
         }
     }
 
-    /// Get the image handle for direct rendering.
-    ///
-    /// Built lazily on first call: the shader widget path never needs it,
-    /// so engines on that path skip the viewport-sized clone entirely.
+    /// Get the image handle for direct rendering. It shares the pixels.
     pub fn as_handle(&self) -> image::Handle {
-        self.handle
-            .get_or_init(|| {
-                image::Handle::from_rgba(self.width, self.height, (*self.raw_pixels).clone())
-            })
-            .clone()
+        self.handle.clone()
     }
 
     /// Image width.
@@ -140,7 +143,7 @@ impl ImageInfo {
     /// Raw RGBA pixel data for direct GPU upload (shader widget path).
     pub fn pixels(&self) -> FramePixels {
         FramePixels {
-            data: Arc::clone(&self.raw_pixels),
+            handle: self.handle.clone(),
             generation: self.generation,
         }
     }
@@ -155,8 +158,7 @@ impl ImageInfo {
         Self {
             width: w,
             height: h,
-            handle: Arc::new(OnceLock::new()),
-            raw_pixels: Arc::new(vec![255; w as usize * h as usize * 4]),
+            handle: image::Handle::from_rgba(w, h, vec![255; w as usize * h as usize * 4]),
             generation: next_generation(),
         }
     }

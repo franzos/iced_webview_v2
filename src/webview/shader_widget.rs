@@ -1,47 +1,14 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use iced::mouse::{self, Interaction};
 use iced::wgpu;
 use iced::widget::shader;
-use iced::{keyboard, Event, Point, Rectangle, Size};
+use iced::Rectangle;
 
-use crate::webview::basic::Action;
-use crate::{FramePixels, ImageInfo};
+use crate::FramePixels;
 
-/// Shader-based rendering for servo webview content.
-///
-/// Uses direct GPU texture updates (`queue.write_texture()`) instead of iced's
-/// image Handle cache, avoiding the texture allocation churn and visible
-/// flickering that happens during rapid frame updates (e.g. scrolling).
-pub struct WebViewShaderProgram<'a> {
-    image_info: &'a ImageInfo,
-    frame_viewport: Rectangle,
-    cursor: Interaction,
-    scale_observer: Arc<AtomicU32>,
-}
-
-impl<'a> WebViewShaderProgram<'a> {
-    pub fn new(
-        image_info: &'a ImageInfo,
-        frame_viewport: Rectangle,
-        cursor: Interaction,
-        scale_observer: Arc<AtomicU32>,
-    ) -> Self {
-        Self {
-            image_info,
-            frame_viewport,
-            cursor,
-            scale_observer,
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct ShaderState {
-    bounds: Size<u32>,
-}
-
+/// Draws a frame through a texture of its own instead of iced's image cache, which would
+/// allocate a new one for every frame and flicker while scrolling.
 pub struct WebViewPrimitive {
     pub(crate) pixels: FramePixels,
     pub(crate) width: u32,
@@ -135,6 +102,21 @@ fn uv_transform(viewport: Rectangle, width: u32, height: u32) -> [f32; 4] {
     ]
 }
 
+/// The part of the frame to draw on the physical `bounds`, one texel per pixel. A frame of
+/// another scale or size is stretched instead.
+fn pixel_slice(frame: Rectangle, bounds: Rectangle, scale: f32) -> Rectangle {
+    let fits = |frame: f32, bounds: f32| (frame - bounds).abs() <= scale + 1.0;
+    if !fits(frame.width, bounds.width) || !fits(frame.height, bounds.height) {
+        return frame;
+    }
+    // iced clips to the rounded bounds, so that is where the first texel goes.
+    Rectangle {
+        x: frame.x + bounds.x - bounds.x.round(),
+        y: frame.y + bounds.y - bounds.y.round(),
+        ..bounds
+    }
+}
+
 // Match the texture format to the surface's color space. The engine produces
 // sRGB-encoded bytes: an sRGB surface needs an sRGB texture (decoded on sample,
 // re-encoded on write); a non-sRGB (web-colors) surface needs a plain texture
@@ -181,17 +163,19 @@ impl shader::Primitive for WebViewPrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
+        bounds: &Rectangle,
         viewport: &shader::Viewport,
     ) {
+        let scale = viewport.scale_factor();
         self.scale_observer
-            .store(viewport.scale_factor().to_bits(), Ordering::Relaxed);
+            .store(scale.to_bits(), Ordering::Relaxed);
 
         if (self.width, self.height) != pipeline.texture_size {
             pipeline.recreate_texture(device, self.width, self.height);
         }
 
-        let uv = uv_transform(self.frame_viewport, self.width, self.height);
+        let slice = pixel_slice(self.frame_viewport, *bounds * scale, scale);
+        let uv = uv_transform(slice, self.width, self.height);
         let uv_bytes: Vec<u8> = uv.iter().flat_map(|f| f.to_ne_bytes()).collect();
         queue.write_buffer(&pipeline.uniforms, 0, &uv_bytes);
 
@@ -200,7 +184,7 @@ impl shader::Primitive for WebViewPrimitive {
         }
 
         let expected_len = 4 * self.width as usize * self.height as usize;
-        if self.pixels.data.len() == expected_len && self.width > 0 && self.height > 0 {
+        if self.pixels.data().len() == expected_len && self.width > 0 && self.height > 0 {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &pipeline.texture,
@@ -208,7 +192,7 @@ impl shader::Primitive for WebViewPrimitive {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &self.pixels.data,
+                self.pixels.data(),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(4 * self.width),
@@ -353,84 +337,6 @@ impl shader::Pipeline for WebViewPipeline {
     }
 }
 
-// -- Program ------------------------------------------------------------------
-
-impl<'a> shader::Program<Action> for WebViewShaderProgram<'a> {
-    type State = ShaderState;
-    type Primitive = WebViewPrimitive;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<shader::Action<Action>> {
-        let size = Size::new(bounds.width.round() as u32, bounds.height.round() as u32);
-        if state.bounds != size {
-            state.bounds = size;
-            return Some(shader::Action::publish(Action::Resize(size)));
-        }
-
-        match event {
-            Event::Keyboard(event) => {
-                if let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(c),
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if modifiers.command() && c.as_str() == "c" {
-                        return Some(shader::Action::publish(Action::CopySelection));
-                    }
-                }
-                Some(shader::Action::publish(Action::SendKeyboardEvent(
-                    event.clone(),
-                )))
-            }
-            Event::Mouse(event) => {
-                if let Some(point) = cursor.position_in(bounds) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        *event, point,
-                    )))
-                } else if matches!(event, mouse::Event::CursorLeft) {
-                    Some(shader::Action::publish(Action::SendMouseEvent(
-                        *event,
-                        Point::ORIGIN,
-                    )))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        _cursor: mouse::Cursor,
-        _bounds: Rectangle,
-    ) -> Self::Primitive {
-        WebViewPrimitive {
-            pixels: self.image_info.pixels(),
-            width: self.image_info.image_width(),
-            height: self.image_info.image_height(),
-            frame_viewport: self.frame_viewport,
-            scale_observer: self.scale_observer.clone(),
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Self::State,
-        _bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Interaction {
-        self.cursor
-    }
-}
-
 // -- WGSL Shader --------------------------------------------------------------
 
 const SHADER_SOURCE: &str = r#"
@@ -462,13 +368,71 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(t_texture, t_sampler, in.uv);
+    // Pages without a background are transparent.
+    let color = textureSample(t_texture, t_sampler, in.uv);
+    return vec4<f32>(color.rgb + 1.0 - color.a, 1.0);
 }
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::{Point, Size};
+
+    fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+        Rectangle::new(Point::new(x, y), Size::new(width, height))
+    }
+
+    #[test]
+    fn every_pixel_shows_its_texel() {
+        let view = rectangle(0.0, 0.0, 400.0, 779.2);
+        let moved = rectangle(100.3, 20.8, 333.3, 747.2);
+        for (bounds, scale, (width, height), scroll) in [
+            (view, 1.0, (400, 780), 0),
+            (moved, 1.0, (334, 748), 0),
+            (moved, 1.5, (501, 1122), 0),
+            (moved, 2.0, (668, 1496), 0),
+            (moved, 1.5, (501, 1122), 321),
+        ] {
+            let viewport = rectangle(0.0, scroll as f32, width as f32, height as f32);
+            let physical = bounds * scale;
+            let slice = pixel_slice(viewport, physical, scale);
+            // Blitz draws a frame higher than the view.
+            let frame_height = height + 2 * scroll;
+            let [u, v, u_scale, v_scale] = uv_transform(slice, width, frame_height);
+
+            let check = |start: f32, length: f32, uv: (f32, f32), texels: u32, first: u32| {
+                let origin = start.round();
+                for pixel in 0..((start + length).round() - origin) as u32 {
+                    let center = origin + pixel as f32 + 0.5;
+                    let texel = (uv.0 + (center - start) / length * uv.1) * texels as f32;
+                    assert_eq!(texel.floor(), (first + pixel) as f32, "{bounds:?} {scale}");
+                }
+            };
+            check(physical.x, physical.width, (u, u_scale), width, 0);
+            check(
+                physical.y,
+                physical.height,
+                (v, v_scale),
+                frame_height,
+                scroll,
+            );
+        }
+    }
+
+    #[test]
+    fn frame_of_another_scale_or_size_is_stretched() {
+        let bounds = rectangle(10.3, 20.8, 400.0, 300.0);
+        for (scale, width, height) in [
+            (1.0, 800.0, 600.0),
+            (2.0, 400.0, 300.0),
+            (1.0, 400.0, 250.0),
+        ] {
+            let frame = rectangle(0.0, 40.0, width, height);
+            assert_eq!(pixel_slice(frame, bounds * scale, scale), frame);
+        }
+    }
+
     #[test]
     fn texture_format_follows_surface_color_space() {
         assert_eq!(

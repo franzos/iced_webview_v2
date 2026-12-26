@@ -9,14 +9,49 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  # Runs the build scripts and tests of all dependencies, so it gets no token.
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev
+      - name: Compare the tag with the version
+        run: test "v$(cargo pkgid | sed 's/.*[@#]//')" = "$GITHUB_REF_NAME"
+      - name: Test
+        run: cargo test --locked
+      - name: Package and build
+        run: ./publish.sh
 
-      - name: Prepare and publish
-        run: chmod +x publish.sh && ./publish.sh --publish
+  upload:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # exchanged for a crates.io token
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - name: Look for the version on crates.io
+        id: index
+        run: |
+          index=$(curl -fsSL --retry 3 https://index.crates.io/ic/ed/iced_webview_v2)
+          if grep -qF "\"vers\":\"${GITHUB_REF_NAME#v}\"" <<< "$index"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Get a crates.io token
+        id: auth
+        if: steps.index.outputs.published != 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Upload
+        if: steps.index.outputs.published != 'true'
+        run: ./publish.sh --publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

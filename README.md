@@ -6,7 +6,7 @@
 
 A library to embed Web views in iced applications
 
-> **Heads up — the [`next`](https://github.com/franzos/iced_webview_v2/tree/next) branch tracks iced `master` and blitz `0.3.0-beta.2` (both on wgpu 29).** Blitz there rasterizes directly on iced's `wgpu::Device` via a shared Vello renderer - no CPU pixel readback. Servo `0.5` and blitz beta-2 share stylo 0.20, so all four engines build together on that branch. It can't be published to crates.io or merged here until iced ships a release on wgpu 29, so `main` stays on the released iced 0.14.
+> **Heads up — the [`next`](https://github.com/franzos/iced_webview_v2/tree/next) branch tracks iced `master` and blitz `0.3.0-beta.7` (both on wgpu 30).** Blitz there rasterizes directly on iced's `wgpu::Device` via a shared Vello renderer - no CPU pixel readback. Servo is at `0.9` there, and all four engines build together on that branch. It can't be published to crates.io or merged here until iced ships a release on wgpu 30, so `main` stays on the released iced 0.14.
 
 This library supports
 - [Blitz] — Rust-native HTML/CSS renderer (Stylo + Taffy + Vello), GPU-rasterized via wgpu, modern CSS (flexbox, grid), no JS
@@ -44,9 +44,8 @@ iced_webview_v2 = { version = "0.1", default-features = false, features = ["blit
 ### Minimal example
 
 ```rust
-use iced::{time, Element, Subscription, Task};
+use iced::{Element, Subscription, Task};
 use iced_webview::{Action, PageType, WebView};
-use std::time::Duration;
 
 type Engine = iced_webview::Litehtml; // or Blitz, Servo, Cef
 
@@ -96,10 +95,7 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        // Drives rendering, image fetching, and engine state
-        time::every(Duration::from_millis(10))
-            .map(|_| Action::Update)
-            .map(Message::WebView)
+        self.webview.subscription().map(Message::WebView)
     }
 }
 
@@ -117,7 +113,17 @@ fn main() -> iced::Result {
 }
 ```
 
-The periodic `Action::Update` subscription is required — it drives rendering, image fetching, and engine state. Use `PageType::Url` to load a URL, or `PageType::Html` to render a raw HTML string. Track navigation with `on_url_change` / `on_title_change`.
+`subscription()` drives rendering, image fetching, and engine state, and an idle litehtml page causes no redraws. It exists for litehtml, and for Servo in the basic `WebView`. The others need a timer:
+
+```rust
+iced::time::every(Duration::from_millis(16)).map(|_| Message::WebView(Action::Update)) // UpdateAll in advanced
+```
+
+Use `PageType::Url` to load a URL, or `PageType::Html` to render a raw HTML string. Track navigation with `on_url_change` / `on_title_change`.
+
+- **Links** - with litehtml and Blitz, a clicked link arrives in `on_action` as `Action::GoToUrl`. Pass it to `update` to follow it, or handle it yourself.
+- **Keyboard** - the view gets keys after a click into it, until a click elsewhere.
+- **Remote content** - `set_remote_content(false)` keeps a page from loading images and stylesheets, so a mail can't report that it was opened. Only litehtml enforces it, the other engines return `false`.
 
 ### Basic vs Advanced WebView
 
@@ -135,7 +141,7 @@ Handled transparently — `webview.view()` returns the right widget type based o
 ## Requirements
 
 - Rust 1.90+ (Blitz crates from git use edition 2024, declared MSRV 1.90)
-- litehtml requires `clang`/`libclang` for building `litehtml-sys`
+- litehtml requires a C and a C++ compiler. The bindings are pre-generated, so it needs no `libclang`
 - Servo requires `fontconfig`, `make`, `cmake`, `clang` (recent version), and `nasm` at build time
 - CEF downloads the Chromium Embedded Framework binary (~200-300 MB) at build time; requires subprocess handling (see below)
 - CEF on Guix: use `manifest-cef.scm` with FHS emulation:
@@ -152,7 +158,7 @@ Handled transparently — `webview.view()` returns the right widget type based o
 
 ### Default engine
 
-The default feature is `litehtml` — it's lightweight, pure-crate.io, and compiles fast. Blitz and Servo are git-only deps and can't be published to crates.io, so they require `--features blitz` or `--features servo` explicitly.
+The default feature is `litehtml` — it's lightweight, pure-crate.io, and compiles fast. The crate on crates.io only has litehtml and CEF. Blitz is a git-only dep, so for `--features blitz` or `--features servo`, depend on this repository.
 
 #### examples:
 
@@ -208,14 +214,16 @@ Blitz and litehtml are not full browsers — there's no JavaScript, and renderin
 
 ### litehtml
 
-- **Limited CSS support** — basic flexbox, no grid, no CSS variables. Works well for table-based layouts and simple pages (emails, documentation).
+- **Limited CSS support** — basic flexbox, no grid. Works well for table-based layouts and simple pages (emails, documentation).
 - **No `:hover` CSS rendering** — cursor changes work, but hover styles are not visually applied.
 - **No JavaScript or navigation history** — static rendering only.
-- **C++ dependency** — requires `clang`/`libclang` for building `litehtml-sys`.
+- **Scrolling** - only the page scrolls. An element with `overflow: auto` and a fixed height cuts its content.
+- **Scale** - an app's own `scale_factor` isn't detected, only the one of the window.
+- **C++ dependency** - requires a C and a C++ compiler for building `litehtml-sys`.
 
 ### Servo
 
-- **Git-only dependency** — `libservo` is not on crates.io, so the `servo` feature cannot be published. Build from git only.
+- **Git only** - the crate on crates.io comes without the `servo` feature. Depend on this repository to use it.
 - **Large binary** — adds 50-150+ MB to the final binary due to SpiderMonkey and Servo's full rendering pipeline.
 - **System deps** — needs `fontconfig`, `make`, `cmake`, `clang` (recent version), and `nasm` at build time.
 - **Text selection** — Servo manages text selection and clipboard (Ctrl+C/V) internally, but the selection is not queryable from the embedding API (`get_selected_text()` returns None).
@@ -243,7 +251,7 @@ Blitz and litehtml are not full browsers — there's no JavaScript, and renderin
 | Feature | Blitz | litehtml | Servo | CEF |
 |---------|-------|----------|-------|-----|
 | **CSS flexbox / grid** | Yes (Firefox's Stylo engine) | Flexbox only (no grid) | Yes | Yes |
-| **CSS variables** | Yes | No | Yes | Yes |
+| **CSS variables** | Yes | Yes | Yes | Yes |
 | **Table layout** | Yes | Yes | Yes | Yes |
 | **JavaScript** | No | No | Yes (SpiderMonkey) | Yes (V8) |
 | **Keyboard input** | Yes (wired to blitz-dom) | No | Yes | Yes |
@@ -257,7 +265,7 @@ Blitz and litehtml are not full browsers — there's no JavaScript, and renderin
 | **Rendering path** | iced shader widget (direct GPU texture) | iced image Handle | iced shader widget (direct GPU texture) | iced shader widget (direct GPU texture) |
 | **Incremental rendering** | No (experimental flag exists) | No | Yes | Yes |
 | **Navigation history** | No | No | Yes | Yes |
-| **Build deps** | Pure Rust | C++ (`clang`/`libclang`) | Rust + system deps (git-only) | C++ (CEF binary download) |
+| **Build deps** | Pure Rust | C and C++ compiler | Rust + system deps (git-only) | C++ (CEF binary download) |
 | **Rendering performance** | Moderate (Vello GPU, viewport-only repaint, GPU→CPU readback tax) | Moderate | Best (full rendering pipeline) | Best (full Chromium pipeline) |
 | **Binary size impact** | Moderate | Small | Large (50-150+ MB) | Large (~200-300 MB runtime) |
 | **License** | MIT/Apache-2.0 + MPL-2.0 (Stylo) | MIT + BSD-3-Clause | MPL-2.0 | Apache-2.0 (this crate) + BSD (CEF) |

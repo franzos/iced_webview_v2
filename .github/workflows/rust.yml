@@ -19,14 +19,28 @@ jobs:
 
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      with:
+        persist-credentials: false
     - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      with:
+        components: rustfmt, clippy
     - name: Install system dependencies
-      run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
-    - name: Check (default/litehtml)
-      run: cargo check --verbose
-    - name: Check (litehtml)
-      run: cargo check --no-default-features --features litehtml --verbose
+      # bindgen picks the newest libclang, which has to match the headers of the default clang.
+      run: |
+        version=$(clang -dumpversion | cut -d. -f1)
+        sudo apt-get update
+        sudo apt-get install -y libfontconfig1-dev cmake python3 nasm "libclang1-$version"
+        ls "/usr/lib/llvm-$version/lib/"libclang*.so*
+        echo "LIBCLANG_PATH=/usr/lib/llvm-$version/lib" >> "$GITHUB_ENV"
+    - name: Format
+      run: cargo fmt --check
+    - name: Clippy (default/litehtml)
+      run: cargo clippy --all-targets -- -D warnings
+    - name: Test (default/litehtml)
+      run: cargo test
+    - name: Check (blitz)
+      run: cargo check --no-default-features --features blitz
     - name: Check (servo)
-      run: cargo check --no-default-features --features servo --verbose
+      run: cargo check --no-default-features --features servo
     - name: Check (docs_only)
-      run: cargo check --no-default-features --features docs_only --verbose
+      run: cargo check --no-default-features --features docs_only

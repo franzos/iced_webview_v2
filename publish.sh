@@ -3,10 +3,12 @@ set -euo pipefail
 
 # Strip git-only features, deps and patches from Cargo.toml for publishing.
 # crates.io rejects packages with git-only deps — even optional ones.
-# Backs up Cargo.toml and restores it after publish (or dry-run).
+# Restores Cargo.toml and Cargo.lock at the end. The copies are outside the repo,
+# because cargo would package them.
 
-cp Cargo.toml Cargo.toml.bak
-trap 'mv Cargo.toml.bak Cargo.toml' EXIT
+backup=$(mktemp -d)
+cp Cargo.toml Cargo.lock "$backup"
+trap 'cp "$backup"/Cargo.* . && rm -r "$backup"' EXIT
 
 # --- Features ---
 
@@ -34,7 +36,7 @@ sed -i '/^anyrender_vello_cpu = {/d' Cargo.toml
 sed -i '/^peniko = {/d' Cargo.toml
 sed -i '/^cursor-icon = {/d' Cargo.toml
 sed -i '/^keyboard-types = {/d' Cargo.toml
-sed -i '/^tokio = {/d' Cargo.toml
+sed -i '/^tokio = {.*optional = true/d' Cargo.toml
 
 # Servo git dep
 sed -i '/^# Servo engine deps/d' Cargo.toml
@@ -71,7 +73,8 @@ cat Cargo.toml
 echo "==========================="
 
 if [[ "${1:-}" == "--publish" ]]; then
-  cargo publish --allow-dirty
+  # Building runs the build scripts of all dependencies, and they could read the token.
+  cargo publish --allow-dirty --no-verify
 else
   cargo publish --dry-run --allow-dirty
 fi
