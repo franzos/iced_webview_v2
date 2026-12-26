@@ -16,11 +16,13 @@ use crate::ImageInfo;
 
 use dpi::PhysicalSize;
 use keyboard_types::{Key, KeyState, NamedKey};
+use servo::profile_traits::{generic_channel, time::ProfilerChan};
 use servo::{
     CreateNewWebViewRequest, Cursor, InputEvent, KeyboardEvent, MouseButton as ServoMouseButton,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
     RenderingContext, Servo as ServoInstance, ServoBuilder, ServoDelegate,
-    SoftwareRenderingContext, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
+    SoftwareRenderingContext, TraversalId, WebDriverCommandMsg, WebDriverLoadStatus,
+    WebDriverLoadStatusMessage, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
     WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
 use servo::{
@@ -67,8 +69,6 @@ static CREATED: AtomicBool = AtomicBool::new(false);
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// When to give up on the page that is in the way.
 const RETRY_TIME: Duration = Duration::from_secs(2);
-/// The same for requests nobody expected. They can be the page itself under another URL.
-const RETRY_STRAYS: u8 = 3;
 
 /// A page the app asked for. Servo drops it without a word while another one is loading.
 #[derive(Clone, Copy)]
@@ -87,12 +87,21 @@ impl Retry {
     }
 }
 
+/// A step back or forward that Servo hasn't finished.
+struct Traversal {
+    id: TraversalId,
+    /// The entry of the history it leads to.
+    index: usize,
+    /// The page of that entry, until Servo requests it. It doesn't if the page is in memory.
+    url: Option<Url>,
+}
+
 /// Shared mutable state populated by the `WebViewDelegate` callbacks and
 /// drained each `update()` tick.
 struct DelegateState {
     url: RefCell<Option<Url>>,
-    /// The last URL Servo reported.
-    page: RefCell<Option<Url>>,
+    /// The history Servo reported last, and the index of the page shown.
+    history: RefCell<(Vec<Url>, usize)>,
     /// Whether that was another page than before.
     arrived: Cell<bool>,
     cursor: Cell<Cursor>,
@@ -100,30 +109,26 @@ struct DelegateState {
     /// Whether this `WebView` loads remote content. Once off it stays off: Servo doesn't tell
     /// which page a request belongs to, so turning it on takes a new `WebView`.
     remote: Cell<bool>,
+    /// The same when the `WebView` was opened.
+    opened_remote: bool,
     /// Whether the page is a local file.
     local: Cell<bool>,
     /// The last click or Enter that hasn't led to a navigation or a new window.
     clicked: Cell<Option<Instant>>,
-    /// The page the app loads or refreshes, until Servo requests it.
+    /// The page the app asked for, until Servo requests it.
     requested: RefCell<Option<Url>>,
-    /// The page the app refreshes, until Servo asks whether it may navigate.
-    refreshed: RefCell<Option<Url>>,
-    /// The page that was allowed for a refresh, until Servo requests it. Servo doesn't tell the
-    /// refresh from a form that the page sends to its own URL.
-    reloading: RefCell<Option<Url>>,
-    /// How often a page or a frame in it navigates to the page in `requested` on its own, until
-    /// Servo requests it that often.
-    rivals: Cell<u32>,
+    /// Set if Servo can drop the load of that page.
+    retry: Cell<Option<Retry>>,
+    /// Where the app goes back or forward to, the last step at the end.
+    traversals: RefCell<Vec<Traversal>>,
+    /// The page of the app that Servo has requested, until it's shown or the load ends.
+    loading: RefCell<Option<Url>>,
+    /// Tells when loads start and end. Servo has no callback for a load that ends without a page.
+    load_status: Option<generic_channel::GenericReceiver<WebDriverLoadStatusMessage>>,
     /// The page a click led to, until Servo requests it.
     approved: RefCell<Option<Url>>,
     /// The page Servo may be about to request when the app asks for another one.
     superseded: RefCell<Option<Url>>,
-    /// Set until Servo requests the page in `requested`.
-    retry: Cell<Option<Retry>>,
-    /// How many other pages Servo requested since then without a known reason.
-    strays: Cell<u8>,
-    /// Whether the app went back or forward, which can request a page again.
-    moved: Cell<bool>,
     /// The window a script or a `_blank` link opened, and when the click was. Exists until it has a
     /// link.
     popup: RefCell<Option<(WebView, Instant)>>,
@@ -148,54 +153,54 @@ impl DelegateState {
     fn request(&self, url: Url) {
         self.leave();
         *self.requested.borrow_mut() = Some(url);
-        self.strays.set(0);
         self.retry.set(Some(Retry::new()));
     }
 
     /// The app goes somewhere else than to the page it asked for, or a click led to.
     fn leave(&self) {
         self.forget_click();
+        self.loading.take();
+        self.supersede(self.approved.take().or(self.requested.take()));
+    }
+
+    fn supersede(&self, page: Option<Url>) {
         self.retry.set(None);
-        self.rivals.set(0);
-        self.refreshed.take();
-        let previous = self.approved.take().or(self.requested.take());
         let mut superseded = self.superseded.borrow_mut();
-        *superseded = superseded.take().or(previous);
+        *superseded = superseded.take().or(page);
+    }
+
+    /// The page the app asked for last, if it's not shown yet.
+    fn awaited(&self) -> Option<Url> {
+        let traversals = self.traversals.borrow();
+        let requested = self.requested.borrow().clone();
+        requested
+            .or_else(|| traversals.last()?.url.clone())
+            .or_else(|| self.loading.borrow().clone())
     }
 
     /// Whether a page may be requested while remote content is off. Uses up the permission.
     fn take_permission(&self, url: &Url, is_get: bool) -> bool {
-        let take = |allowed: &RefCell<Option<Url>>| {
-            let mut allowed = allowed.borrow_mut();
-            allowed
-                .take_if(|allowed| is_same_page(allowed, url))
-                .is_some()
-        };
-        let is_requested = is_in(&self.requested, url);
-        if is_requested && self.rivals.get() > 0 {
-            self.rivals.set(self.rivals.get() - 1);
+        let take = |allowed: &mut Option<Url>| allowed.take_if(|page| is_same_page(page, url));
+        if take(&mut self.approved.borrow_mut()).is_some() {
+            self.loading.take();
+            self.supersede(self.requested.take());
             return true;
         }
-        let approved = take(&self.approved);
-        if !is_get && !approved && !self.remote.get() {
-            // The form took the place of the refresh.
-            if is_requested {
-                self.strays.set(0);
-                if self.retry.get().is_none() {
-                    self.retry.set(Some(Retry::new()));
-                }
-            }
-            // Going back can send a form again.
-            return !is_requested && !is_in(&self.reloading, url) && self.moved.take();
+        if !is_get {
+            return false;
         }
-        let requested = take(&self.requested);
-        if requested {
-            self.reloading.take();
-        }
-        if requested || approved {
+        let mut page = take(&mut self.requested.borrow_mut());
+        if page.is_some() {
             self.retry.set(None);
+        } else {
+            let mut traversals = self.traversals.borrow_mut();
+            page = traversals.iter_mut().find_map(|step| take(&mut step.url));
         }
-        requested || approved || take(&self.superseded) || self.moved.take()
+        if page.is_some() {
+            *self.loading.borrow_mut() = page;
+            return true;
+        }
+        take(&mut self.superseded.borrow_mut()).is_some()
     }
 }
 
@@ -214,8 +219,7 @@ fn upgraded(url: &Url) -> Cow<'_, Url> {
 
 /// Without the fragment.
 fn is_same_page(a: &Url, b: &Url) -> bool {
-    let page = Position::BeforeHost..Position::AfterQuery;
-    upgraded(a)[page.clone()] == upgraded(b)[page]
+    upgraded(a)[..Position::AfterQuery] == upgraded(b)[..Position::AfterQuery]
 }
 
 fn is_in(expected: &RefCell<Option<Url>>, url: &Url) -> bool {
@@ -231,23 +235,37 @@ struct ViewDelegate {
 }
 
 impl WebViewDelegate for ViewDelegate {
-    fn notify_url_changed(&self, _webview: WebView, url: Url) {
-        self.state.local.set(url.scheme() == "file");
-        self.state.moved.set(false);
-        // Also called for frames, and when a script changes the history.
-        let previous = self.state.page.replace(Some(url.clone()));
-        if !previous.is_some_and(|previous| is_same_page(&previous, &url)) {
+    // Also called for frames, and when a script changes the history.
+    fn notify_history_changed(&self, _webview: WebView, entries: Vec<Url>, current: usize) {
+        let state = &self.state;
+        let url = entries[current].clone();
+        state.local.set(url.scheme() == "file");
+        let (previous, index) = state.history.replace((entries, current));
+        let previous = previous.get(index);
+        if !previous.is_some_and(|previous| is_same_page(previous, &url)) {
             // Or the next page could use the click that led to it.
-            self.state.clicked.set(None);
-            self.state.superseded.take();
-            self.state.refreshed.take();
-            self.state.reloading.take();
-            self.state.arrived.set(true);
-            if is_in(&self.state.requested, &url) {
-                self.state.retry.set(None);
+            state.clicked.set(None);
+            state.superseded.take();
+            state.loading.take();
+            state.arrived.set(true);
+            // Servo doesn't tell about the request if the port is blocked. A script can only claim
+            // a page of its own origin.
+            let is_new_origin = previous.is_none_or(|previous| previous.origin() != url.origin());
+            if is_new_origin && is_in(&state.requested, &url) {
+                state.requested.take();
+                state.retry.set(None);
             }
+        } else if is_in(&state.loading, &url) {
+            state.loading.take();
         }
-        *self.state.url.borrow_mut() = Some(url);
+        *state.url.borrow_mut() = Some(url);
+    }
+
+    fn notify_traversal_complete(&self, _webview: WebView, id: TraversalId) {
+        self.state
+            .traversals
+            .borrow_mut()
+            .retain(|step| step.id != id);
     }
 
     fn notify_cursor_changed(&self, _webview: WebView, cursor: Cursor) {
@@ -266,22 +284,17 @@ impl WebViewDelegate for ViewDelegate {
         if scheme == "file" && !state.local.get() {
             return request.deny();
         }
-        if is_in(&state.refreshed, &request.url) {
-            *state.reloading.borrow_mut() = state.refreshed.take();
-            return;
-        }
         let needs_click = matches!(scheme, "http" | "https") && !state.remote.get();
         let clicked = if needs_click {
             state.take_click().is_some()
         } else {
             state.clicked.get().is_some_and(is_recent)
         };
-        if needs_click && !clicked {
-            request.deny();
-        } else if is_in(&state.requested, &request.url) {
-            state.rivals.set(state.rivals.get().saturating_add(1));
-        } else if clicked {
+        if clicked {
             *state.approved.borrow_mut() = Some(request.url.clone());
+        } else if needs_click || is_in(&state.requested, &request.url) {
+            // Servo doesn't tell the page's own request for that page from the app's.
+            request.deny();
         }
     }
 
@@ -291,13 +304,9 @@ impl WebViewDelegate for ViewDelegate {
         // Also set for a frame that a link or a script navigates.
         let allowed = if request.is_for_main_frame {
             state.local.set(scheme == "file");
-            let is_get = request.method == "GET";
-            let expected =
-                state.take_permission(request.url.as_url(), is_get) || request.is_redirect;
-            if !expected {
-                state.strays.set(state.strays.get().saturating_add(1));
-            }
-            expected
+            // Redirects come with the first URL.
+            request.is_redirect
+                || state.take_permission(request.url.as_url(), request.method == "GET")
         } else {
             false
         };
@@ -396,8 +405,6 @@ struct ServoView {
     rendering_context: Rc<SoftwareRenderingContext>,
     /// The URL of the page shown, `about:blank` for `PageType::Html`.
     url: String,
-    /// The page that was asked for last, until Servo shows it.
-    pending: Option<Url>,
     cursor: Interaction,
     last_frame: ImageInfo,
     needs_render: bool,
@@ -420,7 +427,8 @@ struct ServoView {
 ///
 /// Servo ignores a page that is asked for while another one is loading. The view asks again until
 /// Servo requests it, so the first page can show briefly before the second one. If the first page
-/// takes more than two seconds, the second one replaces it and starts a new history.
+/// takes more than two seconds, the second one replaces it and starts a new history. Asking again
+/// for a page that is already on its way does nothing.
 ///
 /// ## Links to a new window
 ///
@@ -453,11 +461,18 @@ struct ServoView {
 ///
 /// - A script can go back to a page of the view's history that is still in memory. That sends no
 ///   request for the page, and what it loads is blocked.
-/// - Loading or refreshing a page after turning it on starts a new history for that view. A link
-///   followed before that leads to a page without remote content.
-/// - A refresh always requests the page with GET, so one that a form led to is requested without the
-///   form's data. A page can make a refresh do nothing, for example with a frame that goes to the
-///   page's URL first. Another refresh can work.
+/// - The first `goto` or refresh after turning it on or off starts a new history for that view, and
+///   nothing of its earlier pages is left. A link followed before that leads to a page without
+///   remote content.
+/// - `goto`, a refresh, back and forward each request one page at most, with GET and without a
+///   `Referer`. A page that a form led to is requested without the form's data. If Servo has dropped
+///   it from memory, going back to it shows an empty page until it is refreshed.
+/// - A refresh loads the page like `goto` does. It adds an entry to the history, and there is
+///   nothing to go forward to afterwards.
+/// - A script can change the page's address within its site (`history.replaceState`), as in
+///   browsers. A refresh, or going back, then requests that address, with any data in it.
+/// - A WebSocket that is open when it's turned off stays open until then. Call `refresh` or `goto`
+///   afterwards.
 /// - After it has been off once, `navigator.sendBeacon` stays blocked, because Servo doesn't tell
 ///   which page uses it.
 ///
@@ -555,24 +570,24 @@ impl Servo {
         url: Option<Url>,
         remote: bool,
     ) -> (WebView, Rc<DelegateState>) {
+        let (sender, load_status) = generic_channel::channel(ProfilerChan(None)).unzip();
         let state = Rc::new(DelegateState {
             url: RefCell::new(None),
-            page: RefCell::new(None),
+            history: RefCell::default(),
             arrived: Cell::new(false),
             cursor: Cell::new(Cursor::Default),
             frame_ready: Cell::new(false),
             remote: Cell::new(remote),
+            opened_remote: remote,
             local: Cell::new(false),
             clicked: Cell::new(None),
             requested: RefCell::new(url.clone()),
-            refreshed: RefCell::new(None),
-            reloading: RefCell::new(None),
-            rivals: Cell::new(0),
+            retry: Cell::new(None),
+            traversals: RefCell::default(),
+            loading: RefCell::new(None),
+            load_status,
             approved: RefCell::new(None),
             superseded: RefCell::new(None),
-            retry: Cell::new(None),
-            strays: Cell::new(0),
-            moved: Cell::new(false),
             popup: RefCell::new(None),
             link: RefCell::new(None),
         });
@@ -587,22 +602,33 @@ impl Servo {
         if let Some(url) = url {
             builder = builder.url(url);
         }
-        (builder.build(), state)
+        let webview = builder.build();
+        if let Some(sender) = sender {
+            self.instance
+                .execute_webdriver_command(WebDriverCommandMsg::AddLoadStatusSender(
+                    webview.id(),
+                    sender,
+                ));
+        }
+        (webview, state)
     }
 
     fn load(&mut self, id: ViewId, url: Url) {
         let Some(view) = self.views.get(id) else {
             return;
         };
-        if self.remote_content.get() && !view.delegate_state.remote.get() {
-            self.reopen(id, url, true);
+        let (state, remote) = (&view.delegate_state, self.remote_content.get());
+        // Servo keeps earlier pages in memory, with the workers and WebSockets they opened.
+        if (state.opened_remote, state.remote.get()) != (remote, remote) {
+            self.reopen(id, url, remote);
             return;
         }
-        view.delegate_state.request(url.clone());
-        view.webview.load(url.clone());
-        if let Some(view) = self.views.get_mut(id) {
-            view.pending = Some(url);
+        if state.awaited().as_ref() == Some(&url) {
+            state.forget_click();
+            return;
         }
+        state.request(url.clone());
+        view.webview.load(url);
     }
 
     /// Load a page in a new `WebView`, which starts a new history.
@@ -610,7 +636,7 @@ impl Servo {
         let Some(view) = self.views.get(id) else {
             return;
         };
-        let (webview, state) = self.open(&view.rendering_context, Some(url.clone()), remote);
+        let (webview, state) = self.open(&view.rendering_context, Some(url), remote);
         webview.set_focused(view.webview.focused());
         let Some(view) = self.views.get_mut(id) else {
             return;
@@ -618,17 +644,32 @@ impl Servo {
         view.webview = webview;
         view.delegate_state = state;
         view.pressed.clear();
-        view.pending = Some(url);
     }
 
-    fn leave(&mut self, id: ViewId) {
-        if let Some(view) = self.views.get_mut(id) {
-            if view.delegate_state.retry.get().is_some() {
-                view.pending = None;
-            }
-            view.delegate_state.leave();
-            view.delegate_state.moved.set(true);
+    fn traverse(&mut self, id: ViewId, forward: bool) {
+        let Some(view) = self.views.get(id) else {
+            return;
+        };
+        let state = &view.delegate_state;
+        let mut traversals = state.traversals.borrow_mut();
+        let (entries, current) = &*state.history.borrow();
+        let from = traversals.last().map_or(*current, |step| step.index);
+        let index = if forward {
+            from + 1
+        } else {
+            from.wrapping_sub(1)
+        };
+        let url = entries.get(index).cloned();
+        if url.is_none() {
+            return;
         }
+        state.leave();
+        let id = if forward {
+            view.webview.go_forward(1)
+        } else {
+            view.webview.go_back(1)
+        };
+        traversals.push(Traversal { id, index, url });
     }
 }
 
@@ -723,25 +764,29 @@ impl Engine for Servo {
             // Drain delegate state
             let state = &view.delegate_state;
             let arrived = state.arrived.take();
+            let load_status = state.load_status.as_ref();
+            let last = std::iter::from_fn(|| load_status?.try_recv().ok()).last();
+            if last.is_some_and(|last| last.status != WebDriverLoadStatus::NavigationStart) {
+                state.loading.take();
+            }
             let requested = state.requested.borrow().clone();
             if let Some((mut retry, page)) = state.retry.get().zip(requested) {
                 let is_due = retry.sent.elapsed() >= RETRY_INTERVAL;
                 let is_late = retry.sent > retry.since && retry.since.elapsed() >= RETRY_TIME;
-                let has_strays = state.strays.get() >= RETRY_STRAYS;
-                if has_strays || is_due && is_late && !arrived {
+                if is_due && is_late {
                     stuck.push((id, page, state.remote.get()));
                 } else if is_due || arrived {
                     // Servo drops it again while a page is loading, this one included.
                     view.webview.load(page);
-                    retry.sent = Instant::now();
                 }
-                state.retry.set(Some(retry));
+                // A page can arrive again and again by changing its URL.
+                if is_due {
+                    retry.sent = Instant::now();
+                    state.retry.set(Some(retry));
+                }
             }
             if let Some(url) = state.url.take() {
                 view.url = reported_url(&url);
-                if state.retry.get().is_none() {
-                    view.pending = None;
-                }
             }
             view.cursor = cursor_to_interaction(state.cursor.get());
             if state.frame_ready.take() {
@@ -796,7 +841,7 @@ impl Engine for Servo {
         };
         let url = content.as_ref().and_then(page_url);
         let (webview, delegate_state) =
-            self.open(&rendering_context, url.clone(), self.remote_content.get());
+            self.open(&rendering_context, url, self.remote_content.get());
         webview.resize(phys);
 
         let view = ServoView {
@@ -804,7 +849,6 @@ impl Engine for Servo {
             delegate_state,
             rendering_context,
             url: "about:blank".to_string(),
-            pending: url,
             cursor: Interaction::Idle,
             last_frame: ImageInfo::blank(phys.width, phys.height),
             needs_render: true,
@@ -955,24 +999,19 @@ impl Engine for Servo {
     }
 
     fn refresh(&mut self, id: ViewId) {
-        let Some(view) = self.views.get_mut(id) else {
+        let Some(view) = self.views.get(id) else {
             return;
         };
-        if self.remote_content.get() && !view.delegate_state.remote.get() {
-            if let Some(url) = view.pending.clone().or_else(|| view.webview.url()) {
-                self.load(id, url);
-            }
-        } else {
-            view.delegate_state.forget_click();
+        let state = &view.delegate_state;
+        if self.remote_content.get() && state.remote.get() {
+            state.forget_click();
             // The page asked for last is still to be requested.
-            if view.delegate_state.retry.get().is_some() {
-                return;
-            }
-            if let Some(url) = view.webview.url() {
-                *view.delegate_state.refreshed.borrow_mut() = Some(url.clone());
-                *view.delegate_state.requested.borrow_mut() = Some(url);
+            if state.retry.get().is_none() {
                 view.webview.reload();
             }
+        } else if let Some(url) = state.awaited().or_else(|| view.webview.url()) {
+            // Servo asks whether a reload may navigate, as it does for the page's own navigations.
+            self.load(id, url);
         }
     }
 
@@ -984,26 +1023,17 @@ impl Engine for Servo {
                 view.delegate_state.remote.set(false);
                 // Given while a script could navigate without a click.
                 view.delegate_state.approved.take();
-                view.delegate_state.rivals.set(0);
             }
         }
         true
     }
 
     fn go_forward(&mut self, id: ViewId) {
-        let webview = self.views.get(id).map(|view| view.webview.clone());
-        if let Some(webview) = webview.filter(WebView::can_go_forward) {
-            self.leave(id);
-            webview.go_forward(1);
-        }
+        self.traverse(id, true);
     }
 
     fn go_back(&mut self, id: ViewId) {
-        let webview = self.views.get(id).map(|view| view.webview.clone());
-        if let Some(webview) = webview.filter(WebView::can_go_back) {
-            self.leave(id);
-            webview.go_back(1);
-        }
+        self.traverse(id, false);
     }
 
     fn get_url(&self, id: ViewId) -> String {
@@ -1082,6 +1112,12 @@ mod tests {
         assert!(same("http://a.example:443/x", "https://a.example/x"));
         assert!(same("http://a.example:81/x", "https://a.example:81/x"));
         assert!(!same("http://a.example:81/x", "https://a.example/x"));
+        assert!(same(
+            "http://me:pw@a.example/x",
+            "https://me:pw@a.example/x"
+        ));
+        assert!(!same("http://me:pw@a.example/x", "http://a.example/x"));
+        assert!(!same("data:a.example/x+xml,y", "http://a.example/x+xml,y"));
     }
 
     #[test]

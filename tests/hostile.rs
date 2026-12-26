@@ -494,6 +494,48 @@ const CASES: &[Case] = &[
         fixed: true,
         run: servo_twice,
     },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo twin",
+        fixed: true,
+        run: servo_twin,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo history",
+        fixed: true,
+        run: servo_history,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo once",
+        fixed: true,
+        run: servo_once,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo claims",
+        fixed: true,
+        run: servo_claims,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo frames",
+        fixed: true,
+        run: servo_frames,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo credentials",
+        fixed: true,
+        run: servo_credentials,
+    },
+    #[cfg(all(feature = "servo", target_os = "linux"))]
+    Case {
+        name: "servo sockets",
+        fixed: true,
+        run: servo_sockets,
+    },
 ];
 
 /// Reads neither the network, while remote content is off, nor local files.
@@ -739,7 +781,9 @@ fn servo_links() {
     assert!(listener.accept().is_err(), "something was requested");
 }
 
-/// Answers with the path as the title. `/hang` never gets an answer, `/slow` one after 900 ms.
+/// Answers with the path as the title. `/hang` never gets an answer, `/slow` one after 900 ms, and
+/// `/moved` redirects to `/to/moved` after 300 ms. `/user` needs credentials. A page runs the script
+/// in `run`.
 ///
 /// A page navigates to `go` again and again. With `post` it sends a form there after a click, or
 /// again and again with `busy`, which is how long its scripts then keep running. With `frames` three
@@ -748,6 +792,8 @@ fn servo_links() {
 struct Site {
     address: String,
     requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The `Referer` and `Authorization` headers of all requests.
+    headers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 #[cfg(all(feature = "servo", target_os = "linux"))]
@@ -758,13 +804,23 @@ impl Site {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = requests.clone();
+        let headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logs = (requests.clone(), headers.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let log = log.clone();
+                let (log, headers) = logs.clone();
                 thread::spawn(move || {
-                    let mut line = String::new();
-                    let _ = BufReader::new(&stream).read_line(&mut line);
+                    let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                    let line = lines.next().unwrap_or_default();
+                    let sent: Vec<_> = lines
+                        .take_while(|line| !line.is_empty())
+                        .filter(|line| {
+                            let line = line.to_lowercase();
+                            line.starts_with("referer:") || line.starts_with("authorization:")
+                        })
+                        .collect();
+                    let is_anonymous = sent.is_empty();
+                    headers.lock().unwrap().extend(sent);
                     let path = line.split(' ').nth(1).unwrap_or_default().to_string();
                     let prefix = if line.starts_with("POST") {
                         "POST "
@@ -778,19 +834,24 @@ impl Site {
                     let delay = match path.as_str() {
                         "/nothing" => 50,
                         path if path.starts_with("/slow") => 900,
+                        path if path.starts_with("/moved") => 300,
                         _ => 0,
                     };
                     thread::sleep(Duration::from_millis(delay));
                     let (status, mime) = match path.as_str() {
                         "/nothing" => ("204 No Content", "text/html"),
                         "/download" => ("200 OK", "application/octet-stream"),
+                        path if path.starts_with("/moved") => ("302 Found", "text/html"),
+                        path if path.starts_with("/user") && is_anonymous => {
+                            ("401 Unauthorized", "text/html")
+                        }
                         _ => ("200 OK", "text/html"),
                     };
                     let page = "<title>/</title><img src=/image><a href=/slow-link \
                                 style='position:fixed;left:0;top:0;width:100%;height:100px'>x</a>\
                                 <form method=post><input name=secret value=x></form>\
                                 <script>const query = new URLSearchParams(location.search);\
-                                const go = query.get('go');\
+                                const go = query.get('go'); eval(query.get('run'));\
                                 if (go) setInterval(() => location = go, 50);\
                                 const form = document.forms[0], busy = query.get('busy');\
                                 form.setAttribute('action', query.get('post'));\
@@ -811,7 +872,9 @@ impl Site {
                                 [innerWidth, devicePixelRatio, document.hasFocus()]</script>";
                     let _ = write!(
                         &stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nLocation: /to{path}\r\n\
+                         WWW-Authenticate: Basic realm=x\r\n\
+                         Connection: close\r\n\r\n"
                     );
                     if status == "200 OK" {
                         let _ = (&stream).write_all(page.as_bytes());
@@ -819,7 +882,11 @@ impl Site {
                 });
             }
         });
-        Self { address, requests }
+        Self {
+            address,
+            requests,
+            headers,
+        }
     }
 
     fn page(&self, path: &str) -> PageType {
@@ -828,13 +895,22 @@ impl Site {
 
     /// Waits until a view shows a page, which has to be its only request.
     fn shows(&self, engine: &mut iced_webview::Servo, id: ViewId, path: &str) {
+        self.arrives(engine, id, path);
+        assert_eq!(self.count(path), 1, "{path}");
+    }
+
+    fn arrives(&self, engine: &mut iced_webview::Servo, id: ViewId, path: &str) {
         let end = Instant::now() + Duration::from_secs(20);
-        while !engine.get_title(id).starts_with(&format!("{path} ")) {
+        let title = path.split('?').next().unwrap();
+        while !engine.get_title(id).starts_with(&format!("{title} ")) {
             assert!(Instant::now() < end, "{path}: {}", engine.get_title(id));
             run(engine, 10);
         }
-        assert!(engine.get_url(id).ends_with(path));
-        assert_eq!(self.count(path), 1, "{path}");
+        assert!(
+            engine.get_url(id).ends_with(path),
+            "{path}: {}",
+            engine.get_url(id)
+        );
     }
 
     fn count(&self, path: &str) -> usize {
@@ -956,7 +1032,7 @@ fn servo_goto() {
             assert!(Instant::now() < end, "a frame took the page's place");
             run(&mut engine, 10);
         }
-        assert_eq!(site.count(&wanted), if on { 2 } else { 1 });
+        assert_eq!(site.count(&wanted), 1);
 
         // A view that was closed requests nothing anymore.
         let id = engine.new_view(SIZE, Some(site.page(&name("/closed"))));
@@ -1147,6 +1223,416 @@ fn servo_refresh() {
     assert!(engine.get_title(id).starts_with("/result "));
     assert_eq!(site.count("/result"), 1);
     assert_eq!(site.count("POST /result"), 1);
+}
+
+/// A page at a `data:` URL can't use the app's refresh for the http URL that looks the same.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_twin() {
+    let proxy = Site::new();
+    env::set_var("http_proxy", &proxy.address);
+    let mut engine = iced_webview::Servo::default();
+    engine.set_remote_content(false);
+    // Waits for the refresh with its script busy, so that its own request comes first.
+    let mail = "<script>location = 'data:evil.example/x+xml,' + encodeURIComponent(\
+                `<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>loads</title></head>\
+                <body><script>setInterval(function() { document.title = 'twin';\
+                location = location.href.replace('data:', 'http://');\
+                const end = Date.now() + 100; while (Math.sign(end - Date.now()) === 1); }, 1)<\\/script></body>\
+                </html>`)</script>";
+    let id = engine.new_view(SIZE, Some(PageType::Html(mail.to_string())));
+    while engine.get_title(id) != "twin" {
+        run(&mut engine, 10);
+    }
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(150));
+        engine.refresh(id);
+        run(&mut engine, 300);
+    }
+    assert_eq!(*proxy.requests.lock().unwrap(), [""; 0]);
+}
+
+/// Servo forgets pages more than 20 entries away. Going there requests them once, with GET.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_history() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    for on in [true, false] {
+        engine.set_remote_content(on);
+        let name = |index: usize| format!("/{index}-{on}");
+        let id = engine.new_view(SIZE, Some(site.page(&name(0))));
+        site.shows(&mut engine, id, &name(0));
+        for index in 1..25 {
+            engine.goto(id, site.page(&name(index)));
+            site.shows(&mut engine, id, &name(index));
+        }
+        let total = || (0..25).map(|index| site.count(&name(index))).sum::<usize>();
+        for index in (0..24).rev() {
+            let before = total();
+            engine.go_back(id);
+            site.arrives(&mut engine, id, &name(index));
+            assert!(total() <= before + 1);
+        }
+        assert_eq!(site.count(&name(0)), 2, "still in memory");
+        for index in 1..25 {
+            let before = total();
+            engine.go_forward(id);
+            site.arrives(&mut engine, id, &name(index));
+            assert!(total() <= before + 1);
+        }
+        assert_eq!(site.count(&name(24)), 2, "still in memory");
+        // All the way at once.
+        for _ in 0..24 {
+            engine.go_back(id);
+        }
+        site.arrives(&mut engine, id, &name(0));
+        run(&mut engine, 300);
+        let highest = (0..25).map(|index| site.count(&name(index))).max();
+        assert!(highest <= Some(4), "{highest:?}");
+        engine.remove_view(id);
+    }
+
+    // A page that a form led to.
+    let id = engine.new_view(SIZE, Some(site.page("/form?post=/result")));
+    site.arrives(&mut engine, id, "/form?post=/result");
+    run(&mut engine, 300);
+    click(&mut engine, id);
+    site.arrives(&mut engine, id, "/result");
+    for index in 0..22 {
+        engine.goto(id, site.page(&format!("/later-{index}")));
+        site.shows(&mut engine, id, &format!("/later-{index}"));
+    }
+    for index in (0..21).rev() {
+        engine.go_back(id);
+        site.arrives(&mut engine, id, &format!("/later-{index}"));
+    }
+    engine.go_back(id);
+    run(&mut engine, 700);
+    assert!(engine.get_url(id).ends_with("/result"));
+    assert_eq!(site.count("/result"), 0);
+    engine.refresh(id);
+    site.arrives(&mut engine, id, "/result");
+    assert_eq!(site.count("/result"), 1);
+    assert_eq!(site.count("POST /result"), 1);
+}
+
+/// Each time the app asks for a page, it's requested once, and not again while it's on its way.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_once() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    for on in [true, false] {
+        engine.set_remote_content(on);
+        let name = |path: &str| format!("{path}-{on}");
+
+        // Asked for again before it arrives.
+        for path in [name("/slow-once"), name("/moved-once")] {
+            let id = engine.new_view(SIZE, Some(site.page(&name("/start"))));
+            site.arrives(&mut engine, id, &name("/start"));
+            for _ in 0..4 {
+                engine.goto(id, site.page(&path));
+                run(&mut engine, 50);
+            }
+            if !on {
+                engine.refresh(id);
+            }
+            run(&mut engine, 2000);
+            assert!(engine.get_url(id).ends_with(&path));
+            assert_eq!(site.count(&path), 1, "{path}");
+            engine.go_back(id);
+            site.arrives(&mut engine, id, &name("/start"));
+            engine.remove_view(id);
+        }
+
+        // A page without content ends the load, so it can be asked for again.
+        let before = site.count("/nothing");
+        let start = name("/before-nothing");
+        let id = engine.new_view(SIZE, Some(site.page(&start)));
+        site.shows(&mut engine, id, &start);
+        for _ in 0..2 {
+            engine.goto(id, site.page("/nothing"));
+            run(&mut engine, 500);
+        }
+        assert_eq!(site.count("/nothing"), before + 2);
+        // A refresh is for the page that is shown.
+        engine.set_remote_content(true);
+        engine.refresh(id);
+        run(&mut engine, 700);
+        assert_eq!(site.count("/nothing"), before + 2);
+        assert_eq!(site.count(&start), 2);
+        engine.set_remote_content(on);
+
+        // One refresh each.
+        let path = name("/refreshed");
+        let id = engine.new_view(SIZE, Some(site.page(&path)));
+        site.shows(&mut engine, id, &path);
+        for count in 2..5 {
+            engine.refresh(id);
+            run(&mut engine, 500);
+            assert_eq!(site.count(&path), count);
+        }
+    }
+
+    // Loaded with the switch off, and turned on while a slow page is on its way.
+    let id = engine.new_view(SIZE, Some(site.page("/before-switch")));
+    site.shows(&mut engine, id, "/before-switch");
+    engine.goto(id, site.page("/slow-switch"));
+    run(&mut engine, 200);
+    engine.set_remote_content(true);
+    engine.refresh(id);
+    site.arrives(&mut engine, id, "/slow-switch");
+    assert_eq!(site.count("/before-switch"), 1);
+}
+
+/// A page can't keep the app from leaving it by claiming to be the page the app asked for.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_claims() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    for on in [true, false] {
+        engine.set_remote_content(on);
+        let name = |path: &str| format!("{path}-{on}");
+        let wanted = name("/wanted");
+        let script = format!(
+            "setInterval(()=>{{for(const+path+of['{wanted}','/x'])\
+             history.replaceState(null,'',path)}},5)"
+        );
+        let id = engine.new_view(SIZE, Some(site.page(&format!("/claims?run={script}"))));
+        while !engine.get_title(id).starts_with("/claims ") {
+            run(&mut engine, 10);
+        }
+        engine.goto(id, site.page(&name("/hang-claims")));
+        run(&mut engine, 100);
+        engine.goto(id, site.page(&wanted));
+        site.shows(&mut engine, id, &wanted);
+    }
+}
+
+/// Frames neither cost the view its history nor take the place of the page the app asked for.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_frames() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    for on in [false, true] {
+        engine.set_remote_content(on);
+        let name = |path: &str| format!("{path}-{on}");
+        let frames = "<title>frames</title><body><script>for (let i = 0; i < 5; i++)\
+                      setTimeout(() => {\
+                      const frame = document.body.appendChild(document.createElement('iframe'));\
+                      setTimeout(() => frame.contentWindow.location = 'data:text/html,' + i, 50) },\
+                      200 + 60 * i)</script>";
+        let id = engine.new_view(SIZE, Some(PageType::Html(frames.to_string())));
+        while engine.get_title(id) != "frames" {
+            run(&mut engine, 10);
+        }
+        engine.goto(id, site.page(&name("/slow-frames")));
+        run(&mut engine, 50);
+        engine.goto(id, site.page(&name("/after-frames")));
+        site.shows(&mut engine, id, &name("/after-frames"));
+        engine.go_back(id);
+        site.shows(&mut engine, id, &name("/slow-frames"));
+    }
+
+    // A frame got the page first, over a redirect that ends while the app waits for it.
+    let frame = format!(
+        "<title>frame</title><body><script>setTimeout(() => {{\
+         const frame = document.body.appendChild(document.createElement('iframe'));\
+         frame.contentWindow.location = '{}/moved-frame' }}, 300)</script>",
+        site.address
+    );
+    let id = engine.new_view(SIZE, Some(PageType::Html(frame)));
+    while engine.get_title(id) != "frame" {
+        run(&mut engine, 10);
+    }
+    engine.goto(id, site.page("/slow-frame"));
+    while site.count("/moved-frame") == 0 {
+        run(&mut engine, 1);
+    }
+    engine.goto(id, site.page("/moved-frame"));
+    site.arrives(&mut engine, id, "/to/moved-frame");
+    assert_eq!(site.count("/moved-frame"), 2);
+}
+
+/// Only the credentials of the app's URL are sent, and no referrer.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_credentials() {
+    let site = Site::new();
+    let mut engine = iced_webview::Servo::default();
+    engine.set_remote_content(false);
+    let address = site.address.replace("//", "//me:secret@");
+    let script = "document.head.innerHTML='%3Cmeta+name=referrer+content=unsafe-url%3E';\
+                  const+other=`http://data:data@${location.host}/user${location.search}`;\
+                  setInterval(function(){location=other},5)";
+    let id = engine.new_view(SIZE, Some(site.page("/slow-user")));
+    run(&mut engine, 100);
+    engine.goto(id, PageType::Url(format!("{address}/user?run={script}")));
+    for _ in 0..4 {
+        run(&mut engine, 1500);
+        engine.refresh(id);
+    }
+    run(&mut engine, 700);
+    assert!(engine.get_title(id).starts_with("/user "));
+    let headers = site.headers.lock().unwrap().clone();
+    assert_eq!(headers.len(), 5, "{headers:?}");
+    for header in headers {
+        assert!(
+            header.to_lowercase().ends_with("basic bwu6c2vjcmv0"),
+            "{header}"
+        );
+    }
+}
+
+/// Once remote content is off, the next page or refresh of a view ends the WebSockets of its frames
+/// and workers. A view that never loaded remote content keeps its history.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn servo_sockets() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("ws://{}", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(std::collections::HashMap::<String, usize>::new()));
+    let log = received.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let log = log.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(&stream);
+                let mut head = Vec::new();
+                while let Some(Ok(line)) = reader.by_ref().lines().next() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    head.push(line);
+                }
+                let path = head[0].split(' ').nth(1).unwrap().to_string();
+                let key = head.iter().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    let is_key = name.eq_ignore_ascii_case("sec-websocket-key");
+                    is_key.then(|| value.trim().to_string())
+                });
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    accept_key(&key.unwrap())
+                );
+                let mut bytes = [0; 1024];
+                while let Ok(len @ 1..) = reader.read(&mut bytes) {
+                    *log.lock().unwrap().entry(path.clone()).or_default() += len;
+                }
+            });
+        }
+    });
+    let count = |path: &str| received.lock().unwrap().get(path).copied().unwrap_or(0);
+
+    let page = |name: &str| {
+        let socket = |path: &str| {
+            format!(
+                "const socket = new WebSocket(`{server}/{name}-{path}`);\
+                 socket.onopen = () => setInterval(() => socket.send(1), 20)"
+            )
+        };
+        PageType::Html(format!(
+            "<title>{name}</title><iframe srcdoc=\"<script>{}</script>\"></iframe><script>\
+             new Worker(URL.createObjectURL(new Blob([{:?}])))</script>",
+            socket("frame"),
+            socket("worker")
+        ))
+    };
+    let mut engine = iced_webview::Servo::default();
+    let names = ["refresh", "goto"];
+    let views = names.map(|name| engine.new_view(SIZE, Some(page(name))));
+    let sent = |name: &str| ["frame", "worker"].map(|path| count(&format!("/{name}-{path}")));
+    let sends = |engine: &mut iced_webview::Servo, name: &str| {
+        let before = sent(name);
+        run(engine, 1000);
+        let after = sent(name);
+        [after[0] > before[0], after[1] > before[1]]
+    };
+    for name in names {
+        while sent(name).contains(&0) {
+            run(&mut engine, 10);
+        }
+    }
+    engine.set_remote_content(false);
+    run(&mut engine, 200);
+    assert_eq!(sends(&mut engine, "refresh"), [true; 2]);
+    engine.refresh(views[0]);
+    run(&mut engine, 500);
+    assert_eq!(sends(&mut engine, "refresh"), [false; 2]);
+    assert_eq!(engine.get_title(views[0]), "refresh");
+    // The other view hasn't loaded anything yet.
+    assert_eq!(sends(&mut engine, "goto"), [true; 2]);
+    engine.goto(views[1], PageType::Html("<title>next</title>".to_string()));
+    run(&mut engine, 500);
+    assert_eq!(sends(&mut engine, "goto"), [false; 2]);
+    assert_eq!(engine.get_title(views[1]), "next");
+
+    let site = Site::new();
+    let id = engine.new_view(SIZE, Some(site.page("/opened-off")));
+    site.shows(&mut engine, id, "/opened-off");
+    engine.set_remote_content(true);
+    engine.set_remote_content(false);
+    engine.goto(id, site.page("/still-off"));
+    site.shows(&mut engine, id, "/still-off");
+    engine.go_back(id);
+    site.shows(&mut engine, id, "/opened-off");
+}
+
+/// The answer to a `Sec-WebSocket-Key`: SHA-1 in Base64.
+#[cfg(all(feature = "servo", target_os = "linux"))]
+fn accept_key(key: &str) -> String {
+    let mut data = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").into_bytes();
+    let bits = 8 * data.len() as u64;
+    data.push(0x80);
+    data.resize(data.len().next_multiple_of(64), 0);
+    if bits % 512 >= 448 {
+        data.resize(data.len() + 64, 0);
+    }
+    let end = data.len() - 8;
+    data[end..].copy_from_slice(&bits.to_be_bytes());
+
+    let mut hash: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for block in data.chunks(64) {
+        let mut words: Vec<_> = block
+            .chunks(4)
+            .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
+            .collect();
+        for i in 16..80 {
+            let word = words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16];
+            words.push(word.rotate_left(1));
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = hash;
+        for (i, word) in words.into_iter().enumerate() {
+            let (f, k) = match i / 20 {
+                0 => (b & c | !b & d, 0x5a827999),
+                1 => (b ^ c ^ d, 0x6ed9eba1),
+                2 => (b & c | b & d | c & d, 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6_u32),
+            };
+            let next = [a.rotate_left(5), f, e, k, word];
+            let next = next.into_iter().fold(0, u32::wrapping_add);
+            (a, b, c, d, e) = (next, a, b.rotate_left(30), c, d);
+        }
+        for (hash, value) in hash.iter_mut().zip([a, b, c, d, e]) {
+            *hash = hash.wrapping_add(value);
+        }
+    }
+
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<_> = hash.iter().flat_map(|word| word.to_be_bytes()).collect();
+    let mut key: String = bytes
+        .chunks(3)
+        .flat_map(|chunk| {
+            let bits = (0..3).fold(0, |bits, i| {
+                bits << 8 | *chunk.get(i).unwrap_or(&0) as usize
+            });
+            [18, 12, 6, 0].map(|shift| char::from(alphabet[bits >> shift & 63]))
+        })
+        .collect();
+    // 20 bytes leave one character of padding.
+    key.replace_range(27.., "=");
+    key
 }
 
 #[cfg(all(feature = "servo", target_os = "linux"))]
