@@ -32,6 +32,9 @@ const MAX_FRAME_BYTES: u32 = 256 << 20;
 /// Cap for the page URL and `<base href>`. The key of every relative image contains one of them.
 const MAX_BASE_LEN: usize = 2048;
 
+/// Cap for the images collected from a page. More than are fetched, because some can't be.
+const MAX_IMAGE_KEYS: usize = 1024;
+
 /// iced uploads an image of this size or more in the background, so it shows a few frames late.
 const MAX_STRIP_BYTES: u32 = 2 << 20;
 
@@ -57,6 +60,8 @@ struct WebviewContainer {
     css_left: Cell<usize>,
     /// `data:` images that were decoded, or failed to. litehtml asks again for every element.
     data_images: HashSet<String>,
+    /// The names of the other images.
+    image_keys: HashSet<String>,
 }
 
 impl WebviewContainer {
@@ -70,6 +75,7 @@ impl WebviewContainer {
             css_cache: RefCell::new(HashMap::new()),
             css_left: Cell::new(MAX_CSS_BYTES),
             data_images: HashSet::new(),
+            image_keys: HashSet::new(),
         }
     }
 
@@ -88,6 +94,7 @@ impl WebviewContainer {
     fn forget_images(&mut self) {
         self.inner.clear_pending_images();
         self.data_images.clear();
+        self.image_keys.clear();
     }
 
     /// The name of an image in `inner`: its address, or `src` if that is a `data:` URL or can't be
@@ -138,7 +145,9 @@ impl DocumentContainer for WebviewContainer {
             return;
         }
         let key = self.image_key(src, baseurl);
-        self.inner.load_image(&key, baseurl, redraw_on_ready);
+        if self.image_keys.len() < MAX_IMAGE_KEYS && self.image_keys.insert(key.to_string()) {
+            self.inner.load_image(&key, baseurl, redraw_on_ready);
+        }
     }
     fn get_image_size(&self, src: &str, baseurl: &str) -> litehtml::Size {
         let key = self.image_key(src, baseurl);
@@ -2302,6 +2311,17 @@ mod tests {
                 resize(&mut engine, id, 800, 600);
             }
         }
+    }
+
+    #[test]
+    fn image_addresses_are_limited() {
+        let same = "<img src=same>".repeat(5000);
+        let other: String = (0..5000).map(|i| format!("<img src={i}>")).collect();
+        let (mut engine, id) = show_at("https://a.example/", &format!("{same}{other}"));
+        assert_eq!(pending(&mut engine).len(), MAX_IMAGE_KEYS);
+        engine.refresh(id);
+        engine.request_render(id);
+        assert_eq!(pending(&mut engine).len(), MAX_IMAGE_KEYS);
     }
 
     #[test]

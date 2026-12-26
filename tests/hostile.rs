@@ -156,6 +156,19 @@ const CASES: &[Case] = &[
             assert_peak(800);
         },
     },
+    // The full address of every image has the base.
+    #[cfg(feature = "litehtml")]
+    Case {
+        name: "litehtml 140000 images",
+        fixed: true,
+        run: || {
+            let images: String = (0..140_000).map(|i| format!("<img src={i}>")).collect();
+            let base = "x".repeat(2000);
+            let html = format!("<base href='https://a.example/{base}/'>{images}");
+            assert_height(litehtml(&html, 1.0), 1.0, 1080.0);
+            assert_peak(600);
+        },
+    },
     #[cfg(feature = "litehtml")]
     Case {
         name: "litehtml 100000 panes",
