@@ -18,6 +18,53 @@
 ### Removed
 - `GpuRasterizer` / `VelloImageRenderer` CPU-buffer path in the blitz engine
 
+## [0.1.14] - 2026-12-26
+
+0.1.13 didn't reach crates.io, so its changes ship here as well.
+
+### Security
+- Pages limited to 2 MB, down from 10 MB (litehtml, Blitz)
+- litehtml: stylesheets limited to 1 MB, down from 5 MB; images to 64 MB per page
+- litehtml: stylesheets limited to 4 MB per page, and one that is linked twice counts twice
+- A tap outside of a page takes the keyboard from it, so text typed elsewhere no longer reaches it
+- Log lines, error pages and `Debug` of the actions show addresses without credentials
+- litehtml 0.2.8: hostile CSS no longer crashes the app or freezes it for minutes
+- litehtml: bounded memory for pages with many images and for tall pages; deeply nested and malformed pages no longer hang or crash
+- litehtml: credentials in image and stylesheet addresses only go to the page's own origin
+- Dependency refresh: `rustls`, `rustls-webpki`, `tokio` and `url` advisories cleared
+
+### Added
+- `set_remote_content`: switch for remote images and stylesheets (litehtml only)
+- `subscription()` for litehtml; an idle page causes no redraws
+- litehtml: `data:` images
+
+### Changed
+- Keys reach a page only after a click into it
+- Clicked links arrive in `on_action` as `Action::GoToUrl` (litehtml, Blitz)
+- `on_url_change` reports a URL once its page has arrived, without credentials
+- `view()` sends `SendKeyboardEvent` instead of `CopySelection` for Ctrl+C
+- Pages without a background are white
+- `Action::Refresh` downloads a URL page again (litehtml, Blitz)
+- Plain text shows as text, other files that aren't HTML show an error (litehtml, Blitz)
+- litehtml: `vh` units and height media queries use the size of the view
+- litehtml: `overflow` other than `visible` cuts content, also of a full-height `overflow: auto` element
+- litehtml: `load_image_from_bytes` takes the `src` that `take_pending_images` returns, now a full address
+- litehtml: serif as the default font, slightly different text baselines
+- litehtml: `<base href>` over 2048 characters is ignored
+- HTTPS uses the system's CA certificates
+- CEF 156
+
+### Fixed
+- Late pages and images no longer show up in a newer page
+- Redirects of pages; charsets of pages and stylesheets
+- litehtml: images appear within a second instead of after the last one
+- Ctrl+C in another widget no longer copies text of the page
+- Drags that end outside the view
+- litehtml: images that arrive one by one no longer keep a slow page busy
+- Ctrl+C in CEF pages
+- litehtml: images with the same relative path in different stylesheets
+- litehtml: pages drawn pixel for pixel instead of slightly squeezed
+
 ## [0.1.13] - 2026-09-05
 
 ### Added
